@@ -126,8 +126,17 @@ func (q *quicStreamConn) Close() error {
 // quic.Transport and UDP PacketConn (preventing socket leaks on restart).
 type QUICListener struct {
 	*quic.Listener
+	obfs    *ObfsPacketConn
 	onClose func()
 	once    sync.Once
+}
+
+// DroppedProbes returns the count of malformed/probe UDP packets silently dropped.
+func (l *QUICListener) DroppedProbes() uint64 {
+	if l == nil || l.obfs == nil {
+		return 0
+	}
+	return l.obfs.DroppedProbes()
 }
 
 // Close closes the QUIC listener and any underlying obfuscated UDP transport.
@@ -183,8 +192,10 @@ func ListenQUICWithObfs(addr string, tlsCfg *tls.Config, obfsPSK []byte) (*QUICL
 	if err != nil {
 		return nil, err
 	}
+	obfsConn := NewObfsPacketConn(pc, obfsPSK)
+	obfsConn.SetQUICFilter(true)
 	tr := &quic.Transport{
-		Conn:                             NewObfsPacketConn(pc, obfsPSK),
+		Conn:                             obfsConn,
 		DisableVersionNegotiationPackets: true,
 	}
 	ln, err := tr.Listen(tlsCfg, qCfg)
@@ -195,6 +206,7 @@ func ListenQUICWithObfs(addr string, tlsCfg *tls.Config, obfsPSK []byte) (*QUICL
 	}
 	return &QUICListener{
 		Listener: ln,
+		obfs:     obfsConn,
 		onClose: func() {
 			_ = tr.Close()
 			_ = pc.Close()
@@ -251,6 +263,7 @@ func (s *ProxyServer) ServeQUIC(ln *QUICListener) error {
 			_ = conn.CloseWithError(0, "")
 			continue
 		}
+		s.stats.quicConns.Add(1)
 		conn.SetCongestionControl(NewAdaptiveHumanCC(0, 0))
 
 		wg.Add(1)

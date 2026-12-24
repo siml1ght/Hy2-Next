@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -27,7 +28,38 @@ var obfsBufPool = sync.Pool{
 // stream scramble so raw QUIC Initial headers are not sent in the clear.
 type ObfsPacketConn struct {
 	net.PacketConn
-	key [32]byte
+	key           [32]byte
+	quicFilter    atomic.Bool
+	droppedProbes atomic.Uint64
+}
+
+// SetQUICFilter enables stateless dropping of unscrambled payloads that do not
+// resemble a valid QUIC v1/v2 packet header (mitigates active UDP probes).
+func (o *ObfsPacketConn) SetQUICFilter(enabled bool) {
+	o.quicFilter.Store(enabled)
+}
+
+// DroppedProbes returns the number of malformed or probe UDP packets silently dropped.
+func (o *ObfsPacketConn) DroppedProbes() uint64 {
+	return o.droppedProbes.Load()
+}
+
+func isPlausibleQUICPacket(p []byte) bool {
+	if len(p) < 18 {
+		return false
+	}
+	b0 := p[0]
+	// RFC 9000 §17.2/17.3: Fixed Bit (0x40) is set on QUIC v1/v2 long & short headers.
+	if b0&0x40 == 0 {
+		return false
+	}
+	if b0&0x80 != 0 {
+		// Long header: check QUIC v1 (0x00000001) or QUIC v2 (0x6b3343cf).
+		ver := binary.BigEndian.Uint32(p[1:5])
+		return ver == 0x00000001 || ver == 0x6b3343cf
+	}
+	// Short header (1-RTT): at least 1 header byte + DCID + 16-byte AEAD tag.
+	return len(p) >= 21
 }
 
 // NewObfsPacketConn constructs an ObfsPacketConn keyed from psk.
@@ -116,6 +148,7 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, addr, err
 		}
 		if n <= ObfsSaltSize {
+			o.droppedProbes.Add(1)
 			continue
 		}
 		payloadLen := n - ObfsSaltSize
@@ -123,6 +156,10 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			payloadLen = len(p)
 		}
 		o.xorStream(p[:payloadLen], buf[ObfsSaltSize:ObfsSaltSize+payloadLen], buf[:ObfsSaltSize])
+		if o.quicFilter.Load() && !isPlausibleQUICPacket(p[:payloadLen]) {
+			o.droppedProbes.Add(1)
+			continue
+		}
 		return payloadLen, addr, nil
 	}
 }

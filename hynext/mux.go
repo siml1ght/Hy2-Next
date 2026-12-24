@@ -437,6 +437,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 			}()
 
 			if isUDP {
+				s.stats.udpAssocs.Add(1)
 				cancelDial()
 				if st.aborted.Load() || ctx.Err() != nil {
 					return
@@ -467,6 +468,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 				return
 			}
 
+			s.stats.streamsOpened.Add(1)
 			upstream, err := s.dialTarget(dialCtx, target)
 			cancelDial()
 			if err != nil {

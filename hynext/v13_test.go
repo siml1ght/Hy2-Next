@@ -604,3 +604,85 @@ func TestServerTLSCurvePreferences(t *testing.T) {
 		t.Fatalf("unexpected CurvePreferences: %v", cfg.CurvePreferences)
 	}
 }
+
+func TestObfsQUICFilterDropsInvalidProbes(t *testing.T) {
+	psk := []byte("obfs-filter-psk-999")
+	srvPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvPC.Close()
+	obfsSrv := NewObfsPacketConn(srvPC, psk)
+	obfsSrv.SetQUICFilter(true)
+
+	cliRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliRaw.Close()
+	obfsCli := NewObfsPacketConn(cliRaw, psk)
+
+	// 1. Short garbage probe (must be silently dropped).
+	_, _ = cliRaw.WriteTo([]byte("hi"), srvPC.LocalAddr())
+	// 2. Non-QUIC payload scrambled with the right PSK (must be silently dropped).
+	badPkt := make([]byte, 32) // b0=0x00 -> fixed bit unset
+	_, _ = obfsCli.WriteTo(badPkt, srvPC.LocalAddr())
+	// 3. Valid QUIC v1 long header packet (must pass through).
+	goodPkt := make([]byte, 32)
+	goodPkt[0] = 0xC0 // long header + fixed bit
+	goodPkt[4] = 0x01 // QUIC v1 (0x00000001)
+	_, _ = obfsCli.WriteTo(goodPkt, srvPC.LocalAddr())
+
+	_ = srvPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := obfsSrv.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("expected valid QUIC packet to pass: %v", err)
+	}
+	if !bytes.Equal(buf[:n], goodPkt) {
+		t.Fatalf("unexpected payload passed filter: %x", buf[:n])
+	}
+	if obfsSrv.DroppedProbes() < 2 {
+		t.Fatalf("expected >= 2 dropped probes, got %d", obfsSrv.DroppedProbes())
+	}
+}
+
+func TestProxyServerStatsSnapshot(t *testing.T) {
+	psk := []byte("stats-snap-psk-123")
+	srvLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvLn.Close()
+	srv, err := NewProxyServer(ProxyServerConfig{
+		PSK:              psk,
+		HandshakeTimeout: 2 * time.Second,
+		IOTimeout:        2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(srvLn) }()
+
+	// One unauthenticated decoy probe.
+	probe, err := net.DialTimeout("tcp", srvLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = probe.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	_ = probe.SetReadDeadline(time.Now().Add(time.Second))
+	var sink [128]byte
+	_, _ = probe.Read(sink[:])
+	_ = probe.Close()
+
+	// Wait briefly for server handler defer.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := srv.Stats()
+		if st.AcceptedConns >= 1 && st.AuthDecoy >= 1 && st.TCPConns >= 1 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("unexpected stats snapshot: %+v", srv.Stats())
+}

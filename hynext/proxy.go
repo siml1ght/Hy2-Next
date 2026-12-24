@@ -69,6 +69,12 @@ type ProxyServer struct {
 	dials   chan struct{}
 	ingress chan struct{}
 	queue   queueBudget
+	stats   proxyStats
+}
+
+// Stats returns a race-free snapshot of runtime connection and stream counters.
+func (s *ProxyServer) Stats() StatsSnapshot {
+	return s.stats.snapshot(0)
 }
 
 // NewProxyServer constructs a HyNext v0.2 proxy server.
@@ -186,6 +192,7 @@ func (s *ProxyServer) Serve(ln net.Listener) error {
 			_ = conn.Close()
 			continue
 		}
+		s.stats.tcpConns.Add(1)
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
@@ -203,6 +210,9 @@ func (s *ProxyServer) HandleConn(conn net.Conn) {
 
 func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fallbackDecoy func(net.Conn)) {
 	defer conn.Close()
+	s.stats.acceptedConns.Add(1)
+	s.stats.activeConns.Add(1)
+	defer s.stats.activeConns.Add(-1)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	var ok bool
@@ -231,6 +241,7 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		return
 	}
 	if !ok {
+		s.stats.authDecoy.Add(1)
 		if fallbackDecoy != nil {
 			fallbackDecoy(nextConn)
 		} else {
@@ -238,6 +249,7 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		}
 		return
 	}
+	s.stats.authOK.Add(1)
 
 	ac, err := NewAEADFrameConn(nextConn, s.cfg.Profile, keys, true, s.cfg.IOTimeout)
 	if err != nil {
