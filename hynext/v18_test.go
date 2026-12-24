@@ -135,6 +135,85 @@ func TestReadFrameWithTimeoutExpiresQuickly(t *testing.T) {
 	}
 }
 
+func TestIdleFINAfterPriorActivity(t *testing.T) {
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	var cn, sn [NonceSize]byte
+	cKeys := DeriveSessionKeys([]byte("idle-fin-activity-psk"), cn, sn)
+	sKeys := *cKeys
+
+	cAC, err := NewAEADFrameConn(cSide, DefaultMimicProfile(), cKeys, false, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sAC, err := NewAEADFrameConn(sSide, DefaultMimicProfile(), &sKeys, true, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotCh := make(chan byte, 4)
+	go func() {
+		defer close(gotCh)
+		for {
+			ft, _, _, rerr := sAC.ReadFrame()
+			if rerr != nil {
+				return
+			}
+			gotCh <- ft
+		}
+	}()
+
+	app, local := net.Pipe()
+	defer app.Close()
+	defer local.Close()
+
+	st := newMuxStream(1)
+	done := make(chan error, 1)
+	go func() {
+		_, _, rerr := st.relay(cAC, local, 150*time.Millisecond)
+		done <- rerr
+	}()
+
+	// Activity before going idle: previously triggered sender StreamReset.
+	if _, err := app.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for idle expiry frame(s) from client.
+	var sawClose, sawReset bool
+	timeout := time.After(2 * time.Second)
+loop:
+	for {
+		select {
+		case ft, ok := <-gotCh:
+			if !ok {
+				break loop
+			}
+			switch ft {
+			case FrameTypeStreamClose:
+				sawClose = true
+				break loop
+			case FrameTypeStreamReset:
+				sawReset = true
+				break loop
+			}
+		case <-timeout:
+			break loop
+		}
+	}
+	st.finish()
+	_ = <-done
+
+	if sawReset {
+		t.Fatal("idle expiry after prior activity must NOT send StreamReset")
+	}
+	if !sawClose {
+		t.Fatal("expected graceful FrameTypeStreamClose on idle expiry after activity")
+	}
+}
+
 type instantTimeoutConn struct {
 	net.Conn
 	reads int

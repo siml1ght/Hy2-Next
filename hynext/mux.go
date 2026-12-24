@@ -246,7 +246,14 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 				}
 				s.touch()
 			}
-			if err == nil || (isTimeoutErr(err) && !s.idleExpired.Load() && s.idle() < timeout) {
+			if err == nil {
+				continue
+			}
+			if isTimeoutErr(err) {
+				if s.idleExpired.Load() {
+					sentFIN = true
+					return
+				}
 				continue
 			}
 			if errors.Is(err, io.EOF) {
@@ -255,9 +262,6 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 				} else {
 					sentFIN = true
 				}
-			} else if s.idleExpired.Load() {
-				// Graceful idle expiry already sent StreamClose; exit without RST.
-				sentFIN = true
 			} else {
 				s.reset(ac)
 			}
@@ -312,6 +316,8 @@ drain:
 					_ = local.SetReadDeadline(time.Now())
 					if tc, ok := local.(interface{ CloseWrite() error }); ok {
 						_ = tc.CloseWrite()
+					} else {
+						_ = local.Close()
 					}
 					timer.Reset(timeout)
 					continue
