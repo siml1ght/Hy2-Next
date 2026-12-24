@@ -73,9 +73,10 @@ func ServerTLSConfig(certFile, keyFile, selfSignedCN string) (*tls.Config, error
 		}
 	}
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"http/1.1"},
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+		NextProtos:       []string{"http/1.1"},
 	}, nil
 }
 

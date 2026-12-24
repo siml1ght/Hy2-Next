@@ -32,7 +32,7 @@ func main() {
 	useMux := flag.Bool("mux", true, "Multiplex SOCKS5 streams over persistent tunnel(s)")
 	poolSize := flag.Int("pool", 2, "Number of parallel mux tunnels (round-robin, 1..8)")
 	tlsSNI := flag.String("tls-sni", "example.com", "TLS ServerName (SNI) to send in ClientHello")
-	tlsFP := flag.String("tls-fp", "chrome", "TLS ClientHello fingerprint: chrome, firefox, or go")
+	tlsFP := flag.String("tls-fp", "auto", "TLS ClientHello fingerprint: auto (OS-matched), chrome, firefox, or go")
 	tlsDesync := flag.Bool("tls-desync", true, "Split initial TLS ClientHello across TCP writes against DPI")
 	tlsInsecure := flag.Bool("tls-insecure", false, "Skip TLS certificate verification (self-signed testing only)")
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")

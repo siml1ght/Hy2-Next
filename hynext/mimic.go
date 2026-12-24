@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"strings"
+	"time"
 )
 
 const (
@@ -47,10 +48,16 @@ type MimicPadding struct {
 	FillerMode    string        `json:"filler_mode"`
 }
 
-// MimicTiming defines inter-arrival delay bounds for future pacing/shaping.
+// MimicTiming defines inter-arrival delay bounds and optional anti-ML shaping
+// parameters (keepalive jitter, initial burst gap, and cover-padding budget).
 type MimicTiming struct {
-	MinIATMs int `json:"min_iat_ms"`
-	MaxIATMs int `json:"max_iat_ms"`
+	MinIATMs       int `json:"min_iat_ms"`
+	MaxIATMs       int `json:"max_iat_ms"`
+	KeepaliveMinMs int `json:"keepalive_min_ms,omitempty"`
+	KeepaliveMaxMs int `json:"keepalive_max_ms,omitempty"`
+	BurstGapMinMs  int `json:"burst_gap_min_ms,omitempty"`
+	BurstGapMaxMs  int `json:"burst_gap_max_ms,omitempty"`
+	PadOverheadPct int `json:"pad_overhead_pct,omitempty"`
 }
 
 // MimicProfile is the parsed v1 .mimic JSON profile.
@@ -160,7 +167,69 @@ func (p *MimicProfile) Validate() error {
 	if p.Timing.MaxIATMs < p.Timing.MinIATMs || p.Timing.MaxIATMs > 5000 {
 		return fmt.Errorf("hynext: max_iat_ms %d invalid (min=%d, max=5000)", p.Timing.MaxIATMs, p.Timing.MinIATMs)
 	}
+	if p.Timing.KeepaliveMinMs < 0 || p.Timing.KeepaliveMaxMs < p.Timing.KeepaliveMinMs || p.Timing.KeepaliveMaxMs > 60000 {
+		return fmt.Errorf("hynext: keepalive range [%d, %d] ms invalid (max=60000)", p.Timing.KeepaliveMinMs, p.Timing.KeepaliveMaxMs)
+	}
+	if p.Timing.BurstGapMinMs < 0 || p.Timing.BurstGapMaxMs < p.Timing.BurstGapMinMs || p.Timing.BurstGapMaxMs > 5000 {
+		return fmt.Errorf("hynext: burst_gap range [%d, %d] ms invalid (max=5000)", p.Timing.BurstGapMinMs, p.Timing.BurstGapMaxMs)
+	}
+	if p.Timing.PadOverheadPct < 0 || p.Timing.PadOverheadPct > 100 {
+		return fmt.Errorf("hynext: pad_overhead_pct %d out of range [0, 100]", p.Timing.PadOverheadPct)
+	}
 	return nil
+}
+
+// NextKeepaliveInterval returns a jittered keepalive delay drawn from the
+// profile's KeepaliveMinMs/MaxMs (capped by maxCap), falling back to the
+// global defaults when omitted.
+func (p *MimicProfile) NextKeepaliveInterval(maxCap time.Duration) time.Duration {
+	if p == nil || p.Timing.KeepaliveMaxMs <= 0 {
+		return nextKeepaliveInterval(maxCap)
+	}
+	lo := time.Duration(p.Timing.KeepaliveMinMs) * time.Millisecond
+	hi := time.Duration(p.Timing.KeepaliveMaxMs) * time.Millisecond
+	if maxCap > 0 && maxCap < hi {
+		hi = maxCap
+	}
+	if lo > hi {
+		lo = hi
+	}
+	if lo < time.Millisecond {
+		lo = time.Millisecond
+	}
+	if hi < lo {
+		hi = lo
+	}
+	return cryptoRandDuration(lo, hi)
+}
+
+// NextBurstGap returns the jittered inter-frame pause used during initial
+// burst smearing, falling back to default smear bounds when omitted.
+func (p *MimicProfile) NextBurstGap() time.Duration {
+	if p == nil || p.Timing.BurstGapMaxMs <= 0 {
+		return cryptoRandDuration(burstSmearMinWait, burstSmearMaxWait)
+	}
+	lo := time.Duration(p.Timing.BurstGapMinMs) * time.Millisecond
+	hi := time.Duration(p.Timing.BurstGapMaxMs) * time.Millisecond
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		hi = lo
+	}
+	return cryptoRandDuration(lo, hi)
+}
+
+// AllowsCoverPadding enforces the profile's optional asymmetric padding budget
+// expressed as a percentage of real payload bytes (0 means unrestricted).
+func (p *MimicProfile) AllowsCoverPadding(dataBytes, padBytes uint64) bool {
+	if p == nil || p.Timing.PadOverheadPct <= 0 {
+		return true
+	}
+	if dataBytes == 0 {
+		return false
+	}
+	return padBytes*100 <= dataBytes*uint64(p.Timing.PadOverheadPct)
 }
 
 // PickFrameSize selects a frame body size according to the configured bucket weights.

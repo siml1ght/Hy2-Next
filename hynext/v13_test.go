@@ -501,3 +501,106 @@ func TestQUICDatagramUDPAssocEndToEnd(t *testing.T) {
 		t.Fatal("expected live datagramMux to be attached on QUIC session with CapDatagram")
 	}
 }
+
+func TestMimicProfileIATAndPaddingBudget(t *testing.T) {
+	// Legacy JSON without new optional fields must still parse cleanly.
+	legacy := []byte(`{
+		"version": 1,
+		"name": "legacy-http3",
+		"mode": "http3-cdn",
+		"max_payload": 1200,
+		"padding": {
+			"min_frame": 64,
+			"max_frame": 1400,
+			"target_buckets": [{"size": 512, "weight": 1}],
+			"filler_mode": "random"
+		},
+		"timing": {"min_iat_ms": 0, "max_iat_ms": 20}
+	}`)
+	if _, err := ParseMimicProfile(legacy); err != nil {
+		t.Fatalf("legacy profile rejected: %v", err)
+	}
+
+	// Profile with explicit IAT keepalive, burst gap, and 20% cover-padding cap.
+	extended := []byte(`{
+		"version": 1,
+		"name": "shaped-web",
+		"mode": "http3-cdn",
+		"max_payload": 1200,
+		"padding": {
+			"min_frame": 64,
+			"max_frame": 1400,
+			"target_buckets": [{"size": 512, "weight": 1}],
+			"filler_mode": "random"
+		},
+		"timing": {
+			"min_iat_ms": 2,
+			"max_iat_ms": 15,
+			"keepalive_min_ms": 3000,
+			"keepalive_max_ms": 7000,
+			"burst_gap_min_ms": 1,
+			"burst_gap_max_ms": 6,
+			"pad_overhead_pct": 20
+		}
+	}`)
+	p, err := ParseMimicProfile(extended)
+	if err != nil {
+		t.Fatalf("extended profile rejected: %v", err)
+	}
+	for range 20 {
+		ka := p.NextKeepaliveInterval(10 * time.Second)
+		if ka < 3*time.Second || ka > 7*time.Second {
+			t.Fatalf("keepalive %v out of [3s, 7s]", ka)
+		}
+		gap := p.NextBurstGap()
+		if gap < 1*time.Millisecond || gap > 6*time.Millisecond {
+			t.Fatalf("burst gap %v out of [1ms, 6ms]", gap)
+		}
+	}
+	if !p.AllowsCoverPadding(1000, 200) {
+		t.Fatal("expected 20% padding to be allowed")
+	}
+	if p.AllowsCoverPadding(1000, 201) {
+		t.Fatal("expected >20% padding to be rejected")
+	}
+
+	// Invalid pad_overhead_pct must fail validation.
+	bad := bytes.Replace(extended, []byte(`"pad_overhead_pct": 20`), []byte(`"pad_overhead_pct": 120`), 1)
+	if _, err := ParseMimicProfile(bad); err == nil {
+		t.Fatal("expected invalid pad_overhead_pct to fail validation")
+	}
+}
+
+func TestAutoFingerprintCoherence(t *testing.T) {
+	if got := ResolveAutoFingerprint("windows"); got != "chrome" {
+		t.Fatalf("windows auto fp = %q, want chrome", got)
+	}
+	if got := ResolveAutoFingerprint("darwin"); got != "chrome" {
+		t.Fatalf("darwin auto fp = %q, want chrome", got)
+	}
+	if got := ResolveAutoFingerprint("android"); got != "chrome" {
+		t.Fatalf("android auto fp = %q, want chrome", got)
+	}
+	if got := ResolveAutoFingerprint("linux"); got != "firefox" {
+		t.Fatalf("linux auto fp = %q, want firefox", got)
+	}
+	if _, name, err := SelectClientHelloID("auto"); err != nil || (name != "chrome" && name != "firefox") {
+		t.Fatalf("SelectClientHelloID(auto) = (%q, %v)", name, err)
+	}
+	if _, _, err := SelectClientHelloID("unknown-browser"); err == nil {
+		t.Fatal("expected unknown fingerprint to fail")
+	}
+}
+
+func TestServerTLSCurvePreferences(t *testing.T) {
+	cfg, err := ServerTLSConfig("", "", "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = 0x%04x, want TLS 1.3", cfg.MinVersion)
+	}
+	if len(cfg.CurvePreferences) != 2 || cfg.CurvePreferences[0] != tls.X25519 || cfg.CurvePreferences[1] != tls.CurveP256 {
+		t.Fatalf("unexpected CurvePreferences: %v", cfg.CurvePreferences)
+	}
+}

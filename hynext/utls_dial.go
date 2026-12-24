@@ -4,11 +4,42 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
+
+// ResolveAutoFingerprint picks a browser ClientHello profile that aligns with
+// the host OS TCP stack (JA4 <-> JA4T coherence) rather than blindly sending a
+// mismatched fingerprint across platforms.
+func ResolveAutoFingerprint(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "linux":
+		return "firefox"
+	default:
+		// Windows, macOS, and Android predominantly present Chromium JA4 signatures.
+		return "chrome"
+	}
+}
+
+// SelectClientHelloID maps a fingerprint name ("auto", "chrome", "firefox")
+// to a uTLS ClientHelloID and its resolved canonical name.
+func SelectClientHelloID(fingerprint string) (utls.ClientHelloID, string, error) {
+	fp := strings.ToLower(strings.TrimSpace(fingerprint))
+	if fp == "auto" {
+		fp = ResolveAutoFingerprint(runtime.GOOS)
+	}
+	switch fp {
+	case "chrome":
+		return utls.HelloChrome_Auto, "chrome", nil
+	case "firefox":
+		return utls.HelloFirefox_Auto, "firefox", nil
+	default:
+		return utls.ClientHelloID{}, "", fmt.Errorf("hynext: unsupported tls fingerprint %q (use auto, chrome, firefox, or go)", fingerprint)
+	}
+}
 
 // DialUTLS13 establishes a TCP connection and performs a TLS 1.3 handshake
 // using a browser uTLS ClientHello fingerprint ("chrome", "firefox", "go").
@@ -41,14 +72,9 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 		return DialTLS13(addr, ClientTLSConfig(serverName, insecure), timeout)
 	}
 
-	var helloID utls.ClientHelloID
-	switch fp {
-	case "chrome":
-		helloID = utls.HelloChrome_Auto
-	case "firefox":
-		helloID = utls.HelloFirefox_Auto
-	default:
-		return nil, fmt.Errorf("hynext: unsupported tls fingerprint %q (use chrome, firefox, or go)", fingerprint)
+	helloID, _, err := SelectClientHelloID(fp)
+	if err != nil {
+		return nil, err
 	}
 
 	dialer := &net.Dialer{Timeout: timeout}

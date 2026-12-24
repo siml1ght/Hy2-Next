@@ -336,7 +336,11 @@ func writeStreamDataSmear(ac *AEADFrameConn, streamID uint32, data []byte, smear
 			targetBody = needed
 		}
 		if smearing && targetBody < needed+128 {
-			targetBody = needed + cryptoRandInt(16, 96)
+			prof := ac.currentProfile()
+			extraPad := cryptoRandInt(16, 96)
+			if prof == nil || prof.AllowsCoverPadding(*sentBytes+uint64(chunkLen), uint64(extraPad)) {
+				targetBody = needed + extraPad
+			}
 		}
 		if err := ac.writeSingleFrame(FrameTypeStreamData, encodeStreamFrame(streamID, chunk), targetBody); err != nil {
 			return err
@@ -348,7 +352,7 @@ func writeStreamDataSmear(ac *AEADFrameConn, streamID uint32, data []byte, smear
 			if aborted != nil && aborted() {
 				return ErrStreamReset
 			}
-			time.Sleep(cryptoRandDuration(burstSmearMinWait, burstSmearMaxWait))
+			time.Sleep(ac.currentProfile().NextBurstGap())
 		}
 	}
 	return nil
@@ -624,7 +628,7 @@ func (ms *MuxClientSession) start() {
 func (m *MuxClientSession) keepaliveLoop() {
 	maxCap := max(time.Millisecond, m.ac.timeout/3)
 	for {
-		interval := nextKeepaliveInterval(maxCap)
+		interval := m.ac.currentProfile().NextKeepaliveInterval(maxCap)
 		timer := time.NewTimer(interval)
 		select {
 		case <-m.doneCh:
