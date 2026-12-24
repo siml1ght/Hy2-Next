@@ -12,10 +12,10 @@ import (
 const (
 	defaultMaxDatagramSize = congestion.ByteCount(congestion.InitialPacketSize)
 	minAdaptiveCwndPackets = 32
-	maxAdaptiveCwndBytes   = congestion.ByteCount(24 * 1024 * 1024)
+	maxAdaptiveCwndBytes   = congestion.ByteCount(16 * 1024 * 1024)
 	defaultMinRateBps      = uint64(4 * 1024 * 1024 / 8)   // 4 Mbps floor (~500 KB/s)
-	defaultMaxRateBps      = uint64(500 * 1024 * 1024 / 8) // 500 Mbps ceiling
-	pacerMaxBurstPackets   = 32
+	defaultMaxRateBps      = uint64(180 * 1024 * 1024 / 8) // 180 Mbps stable ceiling
+	pacerMaxBurstPackets   = 16
 )
 
 // AdaptiveHumanCC implements both hynext.CongestionController and
@@ -63,7 +63,7 @@ var gainWave = [...]float64{1.25, 1.0, 0.90, 1.05, 1.15, 0.95, 1.0, 1.10}
 // NewAdaptiveHumanCC constructs an AdaptiveHumanCC tuned for high-BDP routes.
 func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 	if initialRateBps == 0 {
-		initialRateBps = uint64(60 * 1024 * 1024 / 8) // 60 Mbps (~7.5 MB/s) initial ramp
+		initialRateBps = uint64(40 * 1024 * 1024 / 8) // 40 Mbps (~5.0 MB/s) initial ramp
 	}
 	if maxRateBps == 0 {
 		maxRateBps = defaultMaxRateBps
@@ -74,7 +74,7 @@ func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 	minCwnd := ds * minAdaptiveCwndPackets
 	return &AdaptiveHumanCC{
 		maxDatagramSize: ds,
-		cwnd:            ds * 128,
+		cwnd:            ds * 96,
 		minCwnd:         minCwnd,
 		maxCwnd:         maxAdaptiveCwndBytes,
 		targetRateBps:   initialRateBps,
@@ -186,7 +186,7 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration) {
 	elapsed := now.Sub(c.windowStart)
 	minWindow := 250 * time.Millisecond
 	if c.slowStart {
-		minWindow = 120 * time.Millisecond
+		minWindow = 180 * time.Millisecond
 	}
 	if elapsed < minWindow {
 		return
