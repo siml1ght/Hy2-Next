@@ -825,6 +825,11 @@ func socks5Accept(conn net.Conn) (byte, string, error) {
 	cmd := req[1]
 	if req[0] != 0x05 || (cmd != 0x01 && cmd != 0x03) {
 		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		// Drain the unread address bytes briefly so Windows TCP does not send RST
+		// and discard our SOCKS5 error reply before the client reads it.
+		var drain [64]byte
+		_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _ = conn.Read(drain[:])
 		return 0, "", fmt.Errorf("hynext: unsupported SOCKS5 cmd 0x%02x", cmd)
 	}
 

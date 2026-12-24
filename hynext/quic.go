@@ -314,6 +314,12 @@ func DialQUICWithObfs(addr, serverName string, insecure bool, obfsPSK []byte, ti
 
 // DialQUICWithObfsContext is DialQUICWithObfs honoring parent context cancellation.
 func DialQUICWithObfsContext(parent context.Context, addr, serverName string, insecure bool, obfsPSK []byte, timeout time.Duration) (net.Conn, error) {
+	return DialQUICWithPortHopContext(parent, addr, serverName, insecure, obfsPSK, PortRange{}, timeout)
+}
+
+// DialQUICWithPortHopContext is DialQUICWithObfsContext with optional transparent
+// in-session UDP destination port hopping across portRange (15–40s jitter).
+func DialQUICWithPortHopContext(parent context.Context, addr, serverName string, insecure bool, obfsPSK []byte, portRange PortRange, timeout time.Duration) (net.Conn, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -342,7 +348,11 @@ func DialQUICWithObfsContext(parent context.Context, addr, serverName string, in
 		if perr != nil {
 			return nil, fmt.Errorf("hynext: listen udp client: %w", perr)
 		}
-		tr := &quic.Transport{Conn: NewObfsPacketConn(pc, obfsPSK)}
+		obfsConn := NewObfsPacketConn(pc, obfsPSK)
+		if portRange.Start >= 1 && portRange.End <= 65535 && portRange.Start < portRange.End {
+			obfsConn.SetPortHop(portRange, 15*time.Second, 40*time.Second)
+		}
+		tr := &quic.Transport{Conn: obfsConn}
 		conn, err = tr.Dial(ctx, udpAddr, tlsCfg, qCfg)
 		if err != nil {
 			_ = tr.Close()

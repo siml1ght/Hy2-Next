@@ -347,6 +347,7 @@ func TestSOCKS5Adversarial(t *testing.T) {
 		t.Fatalf("method reply read failed: %v", err)
 	}
 	_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50})
+	_ = c.(*net.TCPConn).CloseWrite()
 	var rep [10]byte
 	if _, err := io.ReadFull(c, rep[:]); err != nil {
 		t.Fatalf("bind error reply read failed: %v", err)
@@ -366,6 +367,7 @@ func TestSOCKS5Adversarial(t *testing.T) {
 		t.Fatalf("method reply read failed: %v", err)
 	}
 	_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00})
+	_ = c.(*net.TCPConn).CloseWrite()
 	if _, err := io.ReadFull(c, rep[:]); err != nil {
 		t.Fatalf("port 0 error reply read failed: %v", err)
 	}

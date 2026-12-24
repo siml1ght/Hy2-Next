@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Race tests
+        run: go test -race -count=1 ./hynext/...
+      - name: Build Linux amd64
+        run: |
+          go build ./cmd/hynext-server
+          go build ./cmd/hynext-client
+      - name: Build Windows amd64 & Android arm64
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/hynext-client.exe ./cmd/hynext-client
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/libhynext.so ./cmd/hynext-client

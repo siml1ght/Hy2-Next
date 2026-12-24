@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -40,6 +41,96 @@ type ObfsPacketConn struct {
 	block         cipher.Block
 	quicFilter    atomic.Bool
 	droppedProbes atomic.Uint64
+
+	hopEnabled   atomic.Bool
+	hopRange     PortRange
+	hopMin       time.Duration
+	hopMax       time.Duration
+	hopNextNano  atomic.Int64
+	hopPort      atomic.Int32
+	hopCount     atomic.Uint64
+	hopMu        sync.Mutex
+	hopCanonical *net.UDPAddr
+}
+
+// SetPortHop enables transparent in-session UDP destination port hopping across
+// pr every [minInterval, maxInterval] without interrupting the active QUIC session.
+// Replies are mapped back to the original dialed remote address for quic-go.
+func (o *ObfsPacketConn) SetPortHop(pr PortRange, minInterval, maxInterval time.Duration) {
+	if pr.Start < 1 || pr.End > 65535 || pr.Start >= pr.End {
+		return
+	}
+	if minInterval <= 0 {
+		minInterval = 15 * time.Second
+	}
+	if maxInterval < minInterval {
+		maxInterval = minInterval
+	}
+	o.hopMu.Lock()
+	o.hopRange = pr
+	o.hopMin = minInterval
+	o.hopMax = maxInterval
+	o.hopMu.Unlock()
+	o.hopPort.Store(int32(cryptoRandInt(pr.Start, pr.End)))
+	o.hopNextNano.Store(time.Now().Add(cryptoRandDuration(minInterval, maxInterval)).UnixNano())
+	o.hopEnabled.Store(true)
+}
+
+// HopCount returns how many in-session destination port hops have occurred.
+func (o *ObfsPacketConn) HopCount() uint64 {
+	return o.hopCount.Load()
+}
+
+func (o *ObfsPacketConn) hopWriteAddr(addr net.Addr) net.Addr {
+	if !o.hopEnabled.Load() {
+		return addr
+	}
+	ua, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return addr
+	}
+	now := time.Now().UnixNano()
+	if now >= o.hopNextNano.Load() {
+		o.hopMu.Lock()
+		if now >= o.hopNextNano.Load() {
+			nextPort := cryptoRandInt(o.hopRange.Start, o.hopRange.End)
+			o.hopPort.Store(int32(nextPort))
+			o.hopNextNano.Store(time.Now().Add(cryptoRandDuration(o.hopMin, o.hopMax)).UnixNano())
+			o.hopCount.Add(1)
+		}
+		if o.hopCanonical == nil {
+			cp := *ua
+			o.hopCanonical = &cp
+		}
+		o.hopMu.Unlock()
+	} else {
+		o.hopMu.Lock()
+		if o.hopCanonical == nil {
+			cp := *ua
+			o.hopCanonical = &cp
+		}
+		o.hopMu.Unlock()
+	}
+	p := int(o.hopPort.Load())
+	if p < 1 || p > 65535 || p == ua.Port {
+		return addr
+	}
+	hopped := *ua
+	hopped.Port = p
+	return &hopped
+}
+
+func (o *ObfsPacketConn) restoreCanonicalAddr(addr net.Addr) net.Addr {
+	if !o.hopEnabled.Load() {
+		return addr
+	}
+	o.hopMu.Lock()
+	canon := o.hopCanonical
+	o.hopMu.Unlock()
+	if canon != nil {
+		return canon
+	}
+	return addr
 }
 
 // NewObfsPacketConn constructs an ObfsPacketConn v2 keyed from psk using AES-256.
@@ -136,7 +227,7 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		clear(body[1+len(p):])
 	}
 	o.xorStream(body, body, out[:ObfsSaltSize])
-	_, err := o.PacketConn.WriteTo(out, addr)
+	_, err := o.PacketConn.WriteTo(out, o.hopWriteAddr(addr))
 	if err != nil {
 		return 0, err
 	}
@@ -181,6 +272,6 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue
 		}
 		copy(p, payload)
-		return len(payload), addr, nil
+		return len(payload), o.restoreCanonicalAddr(addr), nil
 	}
 }

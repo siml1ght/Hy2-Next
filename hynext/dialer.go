@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"time"
 )
 
 // Dialer is the minimal transport-agnostic outbound interface used to embed
@@ -12,6 +14,7 @@ import (
 // local SOCKS5 loopback hop.
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+	ListenPacket(ctx context.Context) (net.PacketConn, error)
 	Close() error
 }
 
@@ -131,5 +134,190 @@ func (o *Outbound) Close() error {
 		return nil
 	}
 	o.client.Close()
+	return nil
+}
+
+// ListenPacket opens a UDP relay PacketConn multiplexed over the active Hy2-Next
+// session (using unreliable RFC 9221 QUIC DATAGRAM when available, with ordered
+// stream fallback for oversized packets or TCP transport).
+func (o *Outbound) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	if o == nil || o.client == nil {
+		return nil, errors.New("hynext: nil outbound")
+	}
+	if o.client.closed.Load() {
+		return nil, ErrMuxClosed
+	}
+	sess, err := o.client.getOrCreateMux()
+	if err != nil {
+		return nil, err
+	}
+	appConn, relayConn := net.Pipe()
+	pctx, cancel := context.WithCancel(ctx)
+	pc := &outboundPacketConn{
+		ctx:    pctx,
+		cancel: cancel,
+		stream: appConn,
+		inRing: newUDPRingQueue(defaultUDPRingCap),
+	}
+	readyCh := make(chan error, 1)
+	go func() {
+		replied, rerr := sess.relayWithDG(relayConn, udpAssocTarget, o.client.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error {
+			pc.dg = dg
+			pc.streamID = streamID
+			pc.touch = touch
+			if dgRing != nil {
+				go func() {
+					for {
+						frame, ok := dgRing.Pop(pctx)
+						if !ok {
+							return
+						}
+						pc.inRing.Push(frame)
+					}
+				}()
+			}
+			go func() {
+				defer pc.inRing.Close()
+				for {
+					addr, data, err := readUDPFrame(appConn)
+					if err != nil {
+						return
+					}
+					frame, err := encodeUDPFrame(addr, data)
+					if err != nil {
+						continue
+					}
+					pc.inRing.Push(frame)
+				}
+			}()
+			readyCh <- nil
+			return nil
+		})
+		if !replied {
+			readyCh <- rerr
+		}
+		_ = relayConn.Close()
+		cancel()
+		pc.inRing.Close()
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = pc.Close()
+		return nil, ctx.Err()
+	case err := <-readyCh:
+		if err != nil {
+			_ = pc.Close()
+			return nil, err
+		}
+		return pc, nil
+	}
+}
+
+type outboundPacketConn struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stream   net.Conn
+	dg       *datagramMux
+	streamID uint32
+	touch    func()
+	inRing   *udpRingQueue
+
+	closeOnce sync.Once
+	mu        sync.Mutex
+	rDeadline time.Time
+	wDeadline time.Time
+}
+
+func (p *outboundPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	ctx := p.ctx
+	var cancel context.CancelFunc
+	p.mu.Lock()
+	dl := p.rDeadline
+	p.mu.Unlock()
+	if !dl.IsZero() {
+		ctx, cancel = context.WithDeadline(ctx, dl)
+		defer cancel()
+	}
+	frame, ok := p.inRing.Pop(ctx)
+	if !ok {
+		if ctx.Err() != nil {
+			return 0, nil, ctx.Err()
+		}
+		return 0, nil, net.ErrClosed
+	}
+	addrStr, data, err := decodeUDPFrame(frame)
+	if err != nil {
+		return 0, nil, err
+	}
+	if p.touch != nil {
+		p.touch()
+	}
+	ua, err := net.ResolveUDPAddr("udp", addrStr)
+	if err != nil {
+		return 0, nil, err
+	}
+	n := copy(b, data)
+	return n, ua, nil
+}
+
+func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	frame, err := encodeUDPFrame(addr.String(), b)
+	if err != nil {
+		return 0, err
+	}
+	if p.dg != nil {
+		if err := p.dg.send(p.streamID, frame); err == nil {
+			if p.touch != nil {
+				p.touch()
+			}
+			return len(b), nil
+		}
+	}
+	p.mu.Lock()
+	dl := p.wDeadline
+	p.mu.Unlock()
+	_ = p.stream.SetWriteDeadline(dl)
+	if _, err := p.stream.Write(frame); err != nil {
+		return 0, err
+	}
+	if p.touch != nil {
+		p.touch()
+	}
+	return len(b), nil
+}
+
+func (p *outboundPacketConn) Close() error {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		p.inRing.Close()
+		_ = p.stream.Close()
+	})
+	return nil
+}
+
+func (p *outboundPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+}
+
+func (p *outboundPacketConn) SetDeadline(t time.Time) error {
+	p.mu.Lock()
+	p.rDeadline = t
+	p.wDeadline = t
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *outboundPacketConn) SetReadDeadline(t time.Time) error {
+	p.mu.Lock()
+	p.rDeadline = t
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *outboundPacketConn) SetWriteDeadline(t time.Time) error {
+	p.mu.Lock()
+	p.wDeadline = t
+	p.mu.Unlock()
 	return nil
 }

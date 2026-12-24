@@ -111,6 +111,7 @@ func main() {
 		target := addr
 		if hasPortRange {
 			target = portRange.PickAddr(addr)
+			return hynext.DialQUICWithPortHopContext(ctx, target, *tlsSNI, *tlsInsecure, obfsPSK, portRange, timeout)
 		}
 		return hynext.DialQUICWithObfsContext(ctx, target, *tlsSNI, *tlsInsecure, obfsPSK, timeout)
 	}
