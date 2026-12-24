@@ -136,3 +136,100 @@ func TestClientHelloSplitterRandomizesOffsets(t *testing.T) {
 		t.Fatalf("expected randomized split offsets, got only %v", firstLens)
 	}
 }
+
+func TestHandshakeVariablePaddingLengths(t *testing.T) {
+	psk := []byte("v15-varpad-handshake-psk")
+	cliLens := make(map[int]bool)
+	for range 20 {
+		env, _, err := BuildPaddedClientEnvelope(psk, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(env) < ClientEnvelopeSize+clientHandshakeMinP || len(env) > ClientEnvelopeSize+clientHandshakeMaxP {
+			t.Fatalf("unexpected client envelope len %d", len(env))
+		}
+		cliLens[len(env)] = true
+	}
+	if len(cliLens) < 5 {
+		t.Fatalf("expected randomized client handshake lengths, got only %d distinct", len(cliLens))
+	}
+
+	// Verify server ack lengths are also randomized across handshakes.
+	srvLens := make(map[int]bool)
+	for range 12 {
+		c1, c2 := net.Pipe()
+		srvDone := make(chan error, 1)
+		go func() {
+			ok, _, _, err := ServerHandshakeSession(c2, psk, nil, DefaultMaxClockSkew, 2*time.Second, nil)
+			if !ok {
+				srvDone <- err
+			} else {
+				srvDone <- nil
+			}
+			_ = c2.Close()
+		}()
+		env, _, err := BuildPaddedClientEnvelope(psk, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c1.Write(env); err != nil {
+			t.Fatal(err)
+		}
+		ackBuf := make([]byte, 1024)
+		n, err := c1.Read(ackBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c1.Close()
+		if err := <-srvDone; err != nil {
+			t.Fatalf("server handshake failed: %v", err)
+		}
+		if n < ServerAckSize+serverHandshakeMinP || n > ServerAckSize+serverHandshakeMaxP {
+			t.Fatalf("unexpected server ack len %d", n)
+		}
+		srvLens[n] = true
+	}
+	if len(srvLens) < 4 {
+		t.Fatalf("expected randomized server ack lengths, got only %d distinct", len(srvLens))
+	}
+}
+
+func TestObfsV2AES256CTRAndRandomUDPPadding(t *testing.T) {
+	psk := []byte("v15-obfs-aes256ctr-psk")
+	rawSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawSrv.Close()
+
+	rawCli, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawCli.Close()
+	obfsCli := NewObfsPacketConn(rawCli, psk)
+
+	// Send 20 identical 1200-byte QUIC Initial packets and verify raw wire sizes vary.
+	quicInit := make([]byte, 1200)
+	quicInit[0] = 0xC0
+	quicInit[4] = 0x01
+	wireLens := make(map[int]bool)
+	buf := make([]byte, 2048)
+	for range 20 {
+		if _, err := obfsCli.WriteTo(quicInit, rawSrv.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		_ = rawSrv.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := rawSrv.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n > obfsMaxPacketBytes {
+			t.Fatalf("obfs UDP packet %d exceeded MTU cap %d", n, obfsMaxPacketBytes)
+		}
+		wireLens[n] = true
+	}
+	if len(wireLens) < 5 {
+		t.Fatalf("expected randomized UDP wire lengths for 1200B QUIC Initials, got %d distinct: %v", len(wireLens), wireLens)
+	}
+}

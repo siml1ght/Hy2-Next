@@ -262,8 +262,8 @@ func TestBadServerAckRejected(t *testing.T) {
 	defer c2.Close()
 
 	go func() {
-		var env [ClientEnvelopeSize]byte
-		_, _ = io.ReadFull(c2, env[:])
+		env := make([]byte, ClientEnvelopeSize+maxHandshakePad)
+		_, _ = c2.Read(env)
 		var fakeAck [ServerAckSize]byte
 		_, _ = c2.Write(fakeAck[:])
 	}()

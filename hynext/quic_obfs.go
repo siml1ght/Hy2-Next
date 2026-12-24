@@ -1,6 +1,8 @@
 package hynext
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -11,9 +13,12 @@ import (
 )
 
 const (
-	// ObfsSaltSize is the per-packet random salt prepended by ObfsPacketConn.
-	ObfsSaltSize = 8
+	// ObfsSaltSize is the per-packet 16-byte random IV prepended by ObfsPacketConn v2.
+	ObfsSaltSize = aes.BlockSize // 16 bytes for AES-256-CTR IV
 
+	obfsPadLenSize     = 1
+	obfsMaxRandomPad   = 64
+	obfsMaxPacketBytes = 1420 // stay below 1500B Ethernet MTU to avoid fragmentation
 	obfsDefaultBufSize = 4096
 )
 
@@ -24,13 +29,30 @@ var obfsBufPool = sync.Pool{
 	},
 }
 
-// ObfsPacketConn wraps a UDP net.PacketConn with a PSK-keyed salted SHA-256
-// stream scramble so raw QUIC Initial headers are not sent in the clear.
+// ObfsPacketConn wraps a UDP net.PacketConn with hardware-accelerated AES-256-CTR
+// (no ChaCha20) using a fresh 16-byte random IV and randomized trailing padding
+// (0..64 B) per datagram so neither QUIC Initial headers nor fixed 1208B lengths
+// are exposed on the wire.
+//
+// Wire format: [iv(16)] || AES-256-CTR(key, iv, [padLen(1)][payload][randomPad(padLen)]).
 type ObfsPacketConn struct {
 	net.PacketConn
-	key           [32]byte
+	block         cipher.Block
 	quicFilter    atomic.Bool
 	droppedProbes atomic.Uint64
+}
+
+// NewObfsPacketConn constructs an ObfsPacketConn v2 keyed from psk using AES-256.
+func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
+	key := sha256.Sum256(append([]byte("hynext-quic-obfs-aes256ctr-v2:"), psk...))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		panic(err)
+	}
+	return &ObfsPacketConn{
+		PacketConn: inner,
+		block:      block,
+	}
 }
 
 // SetQUICFilter enables stateless dropping of unscrambled payloads that do not
@@ -62,14 +84,6 @@ func isPlausibleQUICPacket(p []byte) bool {
 	return len(p) >= 21
 }
 
-// NewObfsPacketConn constructs an ObfsPacketConn keyed from psk.
-func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
-	return &ObfsPacketConn{
-		PacketConn: inner,
-		key:        sha256.Sum256(append([]byte("hynext-quic-obfs-v1:"), psk...)),
-	}
-}
-
 // SetReadBuffer forwards UDP socket buffer tuning to the underlying *net.UDPConn.
 func (o *ObfsPacketConn) SetReadBuffer(bytes int) error {
 	if uc, ok := o.PacketConn.(*net.UDPConn); ok {
@@ -86,29 +100,20 @@ func (o *ObfsPacketConn) SetWriteBuffer(bytes int) error {
 	return nil
 }
 
-func (o *ObfsPacketConn) xorStream(dst, src, salt []byte) {
-	var block [sha256.Size]byte
-	var hInput [32 + ObfsSaltSize + 4]byte
-	copy(hInput[0:32], o.key[:])
-	copy(hInput[32:32+ObfsSaltSize], salt)
-	var counter uint32
-	for i := 0; i < len(src); i += sha256.Size {
-		binary.BigEndian.PutUint32(hInput[32+ObfsSaltSize:], counter)
-		counter++
-		block = sha256.Sum256(hInput[:])
-		end := i + sha256.Size
-		if end > len(src) {
-			end = len(src)
-		}
-		for j := i; j < end; j++ {
-			dst[j] = src[j] ^ block[j-i]
-		}
-	}
+func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
+	cipher.NewCTR(o.block, iv).XORKeyStream(dst, src)
 }
 
-// WriteTo prepends a fresh 8-byte salt and scrambles the payload before sending.
+// WriteTo prepends a fresh 16-byte IV, adds randomized trailing padding (0..64 B
+// within MTU), and encrypts the datagram with AES-256-CTR.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	need := ObfsSaltSize + len(p)
+	padLen := 0
+	maxRoom := obfsMaxPacketBytes - (ObfsSaltSize + obfsPadLenSize + len(p))
+	if maxRoom > 0 {
+		limit := min(obfsMaxRandomPad, maxRoom)
+		padLen = cryptoRandInt(0, limit)
+	}
+	need := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
 	var out []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -121,7 +126,16 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if _, err := io.ReadFull(rand.Reader, out[:ObfsSaltSize]); err != nil {
 		return 0, err
 	}
-	o.xorStream(out[ObfsSaltSize:], p, out[:ObfsSaltSize])
+	// Build plaintext in-place after the 16B IV, then encrypt in-place with AES-256-CTR.
+	body := out[ObfsSaltSize:]
+	body[0] = byte(padLen)
+	copy(body[1:1+len(p)], p)
+	if padLen > 0 {
+		// Deterministic zero/random tail is encrypted by AES-256-CTR with fresh IV,
+		// so ciphertext is indistinguishable from uniform randomness with zero extra rand.Read.
+		clear(body[1+len(p):])
+	}
+	o.xorStream(body, body, out[:ObfsSaltSize])
 	_, err := o.PacketConn.WriteTo(out, addr)
 	if err != nil {
 		return 0, err
@@ -129,10 +143,10 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-// ReadFrom strips the 8-byte salt and unscrambles the packet in place.
-// Truncated/garbage packets shorter than ObfsSaltSize+1 are skipped cleanly.
+// ReadFrom strips the 16-byte IV, decrypts with AES-256-CTR, strips trailing
+// random padding, and optionally drops non-QUIC probes statelessly.
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	need := ObfsSaltSize + len(p)
+	need := ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad
 	var buf []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -147,19 +161,26 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, addr, err
 		}
-		if n <= ObfsSaltSize {
+		if n <= ObfsSaltSize+obfsPadLenSize {
 			o.droppedProbes.Add(1)
 			continue
 		}
-		payloadLen := n - ObfsSaltSize
-		if payloadLen > len(p) {
-			payloadLen = len(p)
-		}
-		o.xorStream(p[:payloadLen], buf[ObfsSaltSize:ObfsSaltSize+payloadLen], buf[:ObfsSaltSize])
-		if o.quicFilter.Load() && !isPlausibleQUICPacket(p[:payloadLen]) {
+		body := buf[ObfsSaltSize:n]
+		o.xorStream(body, body, buf[:ObfsSaltSize])
+		padLen := int(body[0])
+		if padLen > obfsMaxRandomPad || 1+padLen >= len(body) {
 			o.droppedProbes.Add(1)
 			continue
 		}
-		return payloadLen, addr, nil
+		payload := body[1 : len(body)-padLen]
+		if len(payload) > len(p) {
+			payload = payload[:len(p)]
+		}
+		if o.quicFilter.Load() && !isPlausibleQUICPacket(payload) {
+			o.droppedProbes.Add(1)
+			continue
+		}
+		copy(p, payload)
+		return len(payload), addr, nil
 	}
 }

@@ -89,25 +89,29 @@ func (s *UserStore) Count() int {
 }
 
 // Match verifies a client handshake tag against all registered users without
-// early-exit timing leaks. Returns a copy of the matched user's PSK.
-func (s *UserStore) Match(ts int64, nonce [NonceSize]byte, tag []byte) (string, []byte, bool) {
+// early-exit timing leaks. Returns a copy of the matched user's PSK and
+// the unmasked client padding length.
+func (s *UserStore) Match(ts int64, nonce [NonceSize]byte, maskedPadLen [2]byte, tag []byte) (string, []byte, uint16, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var matchedID string
 	var matchedPSK []byte
+	var matchedPad uint16
 	found := false
 	for id, psk := range s.users {
 		derived := deriveHandshakeKey(psk)
-		expected := computeClientTag(derived, ts, nonce)
+		padLen := unmaskClientPadLen(derived, ts, nonce, maskedPadLen)
+		expected := computeClientTag(derived, ts, nonce, padLen)
 		if hmac.Equal(tag, expected) && !found {
 			found = true
 			matchedID = id
+			matchedPad = padLen
 			matchedPSK = make([]byte, len(psk))
 			copy(matchedPSK, psk)
 		}
 	}
-	return matchedID, matchedPSK, found
+	return matchedID, matchedPSK, matchedPad, found
 }
 
 // LoadUsersFile loads a JSON map of {"userID": "psk", ...} into a UserStore.

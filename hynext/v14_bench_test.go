@@ -58,12 +58,12 @@ func BenchmarkObfsXOR1250(b *testing.B) {
 	o := NewObfsPacketConn(pc, []byte("bench-obfs-psk"))
 	src := make([]byte, 1250)
 	dst := make([]byte, 1250)
-	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	iv := make([]byte, ObfsSaltSize)
 
 	b.SetBytes(int64(len(src)))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		o.xorStream(dst, src, salt)
+		o.xorStream(dst, src, iv)
 	}
 }

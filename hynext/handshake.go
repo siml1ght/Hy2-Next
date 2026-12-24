@@ -16,10 +16,16 @@ import (
 const (
 	// NonceSize is the byte length of client and server handshake nonces.
 	NonceSize = 16
-	// ClientEnvelopeSize = nonce(16) + unix_timestamp(8) + hmac_sha256(32).
-	ClientEnvelopeSize = NonceSize + 8 + sha256.Size
-	// ServerAckSize = server_nonce(16) + hmac_sha256(32).
-	ServerAckSize = NonceSize + sha256.Size
+	// ClientEnvelopeSize = nonce(16) + unix_timestamp(8) + masked_pad_len(2) + hmac_sha256(32).
+	ClientEnvelopeSize = NonceSize + 8 + 2 + sha256.Size
+	// ServerAckSize = server_nonce(16) + masked_pad_len(2) + hmac_sha256(32).
+	ServerAckSize = NonceSize + 2 + sha256.Size
+
+	maxHandshakePad     = 1024
+	clientHandshakeMinP = 120
+	clientHandshakeMaxP = 480
+	serverHandshakeMinP = 100
+	serverHandshakeMaxP = 420
 
 	// DefaultMaxClockSkew is the allowed timestamp drift for handshakes.
 	DefaultMaxClockSkew = 30 * time.Second
@@ -40,40 +46,126 @@ func deriveHandshakeKey(psk []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func computeClientTag(derivedKey []byte, ts int64, nonce [NonceSize]byte) []byte {
+func clientPadMask(derivedKey []byte, ts int64, nonce [NonceSize]byte) [2]byte {
 	var tsBuf [8]byte
 	binary.BigEndian.PutUint64(tsBuf[:], uint64(ts))
 	mac := hmac.New(sha256.New, derivedKey)
-	mac.Write([]byte("hynext-hs-v1"))
+	mac.Write([]byte("hynext-hs-padmask-v15"))
 	mac.Write(tsBuf[:])
 	mac.Write(nonce[:])
-	return mac.Sum(nil)
+	sum := mac.Sum(nil)
+	return [2]byte{sum[0], sum[1]}
 }
 
-func computeServerTag(derivedKey []byte, clientNonce, serverNonce [NonceSize]byte) []byte {
+func maskClientPadLen(derivedKey []byte, ts int64, nonce [NonceSize]byte, padLen uint16) [2]byte {
+	mask := clientPadMask(derivedKey, ts, nonce)
+	var out [2]byte
+	binary.BigEndian.PutUint16(out[:], padLen)
+	out[0] ^= mask[0]
+	out[1] ^= mask[1]
+	return out
+}
+
+func unmaskClientPadLen(derivedKey []byte, ts int64, nonce [NonceSize]byte, masked [2]byte) uint16 {
+	mask := clientPadMask(derivedKey, ts, nonce)
+	var raw [2]byte
+	raw[0] = masked[0] ^ mask[0]
+	raw[1] = masked[1] ^ mask[1]
+	return binary.BigEndian.Uint16(raw[:])
+}
+
+func serverPadMask(derivedKey []byte, clientNonce, serverNonce [NonceSize]byte) [2]byte {
 	mac := hmac.New(sha256.New, derivedKey)
-	mac.Write([]byte("hynext-hs-ack-v1"))
+	mac.Write([]byte("hynext-hs-ack-padmask-v15"))
 	mac.Write(clientNonce[:])
 	mac.Write(serverNonce[:])
+	sum := mac.Sum(nil)
+	return [2]byte{sum[0], sum[1]}
+}
+
+func maskServerPadLen(derivedKey []byte, clientNonce, serverNonce [NonceSize]byte, padLen uint16) [2]byte {
+	mask := serverPadMask(derivedKey, clientNonce, serverNonce)
+	var out [2]byte
+	binary.BigEndian.PutUint16(out[:], padLen)
+	out[0] ^= mask[0]
+	out[1] ^= mask[1]
+	return out
+}
+
+func unmaskServerPadLen(derivedKey []byte, clientNonce, serverNonce [NonceSize]byte, masked [2]byte) uint16 {
+	mask := serverPadMask(derivedKey, clientNonce, serverNonce)
+	var raw [2]byte
+	raw[0] = masked[0] ^ mask[0]
+	raw[1] = masked[1] ^ mask[1]
+	return binary.BigEndian.Uint16(raw[:])
+}
+
+func computeClientTag(derivedKey []byte, ts int64, nonce [NonceSize]byte, padLen uint16) []byte {
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(ts))
+	var padBuf [2]byte
+	binary.BigEndian.PutUint16(padBuf[:], padLen)
+	mac := hmac.New(sha256.New, derivedKey)
+	mac.Write([]byte("hynext-hs-v15"))
+	mac.Write(tsBuf[:])
+	mac.Write(nonce[:])
+	mac.Write(padBuf[:])
 	return mac.Sum(nil)
 }
 
-// BuildClientEnvelope constructs a signed zero-signature client handshake envelope.
+func computeServerTag(derivedKey []byte, clientNonce, serverNonce [NonceSize]byte, padLen uint16) []byte {
+	var padBuf [2]byte
+	binary.BigEndian.PutUint16(padBuf[:], padLen)
+	mac := hmac.New(sha256.New, derivedKey)
+	mac.Write([]byte("hynext-hs-ack-v15"))
+	mac.Write(clientNonce[:])
+	mac.Write(serverNonce[:])
+	mac.Write(padBuf[:])
+	return mac.Sum(nil)
+}
+
+// BuildClientEnvelope constructs a signed zero-signature client handshake envelope
+// with zero trailing padding (primarily for tests/fixed-size callers).
 func BuildClientEnvelope(psk []byte, now time.Time) (envelope [ClientEnvelopeSize]byte, nonce [NonceSize]byte, err error) {
-	if len(psk) == 0 {
-		return envelope, nonce, errors.New("hynext: empty PSK")
-	}
-	if _, err = io.ReadFull(rand.Reader, nonce[:]); err != nil {
+	wire, n, err := buildClientEnvelopeWithPad(psk, now, 0)
+	if err != nil {
 		return envelope, nonce, err
+	}
+	copy(envelope[:], wire)
+	return envelope, n, nil
+}
+
+// BuildPaddedClientEnvelope constructs a variable-length signed client handshake
+// envelope with randomized padding (120..480 B) to eliminate fixed 56B signatures.
+func BuildPaddedClientEnvelope(psk []byte, now time.Time) ([]byte, [NonceSize]byte, error) {
+	padLen := uint16(cryptoRandInt(clientHandshakeMinP, clientHandshakeMaxP))
+	return buildClientEnvelopeWithPad(psk, now, padLen)
+}
+
+func buildClientEnvelopeWithPad(psk []byte, now time.Time, padLen uint16) ([]byte, [NonceSize]byte, error) {
+	var nonce [NonceSize]byte
+	if len(psk) == 0 {
+		return nil, nonce, errors.New("hynext: empty PSK")
+	}
+	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+		return nil, nonce, err
 	}
 	ts := now.Unix()
 	derived := deriveHandshakeKey(psk)
-	tag := computeClientTag(derived, ts, nonce)
+	maskedPad := maskClientPadLen(derived, ts, nonce, padLen)
+	tag := computeClientTag(derived, ts, nonce, padLen)
 
-	copy(envelope[0:NonceSize], nonce[:])
-	binary.BigEndian.PutUint64(envelope[NonceSize:NonceSize+8], uint64(ts))
-	copy(envelope[NonceSize+8:], tag)
-	return envelope, nonce, nil
+	out := make([]byte, ClientEnvelopeSize+int(padLen))
+	copy(out[0:NonceSize], nonce[:])
+	binary.BigEndian.PutUint64(out[NonceSize:NonceSize+8], uint64(ts))
+	copy(out[NonceSize+8:NonceSize+10], maskedPad[:])
+	copy(out[NonceSize+10:ClientEnvelopeSize], tag)
+	if padLen > 0 {
+		if _, err := io.ReadFull(rand.Reader, out[ClientEnvelopeSize:]); err != nil {
+			return nil, nonce, err
+		}
+	}
+	return out, nonce, nil
 }
 
 // ReplayCache stores recently accepted nonces to block replay/active-probing attacks.
@@ -239,7 +331,9 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 	var clientNonce [NonceSize]byte
 	copy(clientNonce[:], buf[0:NonceSize])
 	ts := int64(binary.BigEndian.Uint64(buf[NonceSize : NonceSize+8]))
-	tag := buf[NonceSize+8:]
+	var maskedPad [2]byte
+	copy(maskedPad[:], buf[NonceSize+8:NonceSize+10])
+	tag := buf[NonceSize+10:]
 
 	tsTime := time.Unix(ts, 0)
 	cur := now()
@@ -247,17 +341,26 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 
 	var userID string
 	var matchedPSK []byte
+	var clientPadLen uint16
 	var tagOK bool
 	if store != nil {
-		userID, matchedPSK, tagOK = store.Match(ts, clientNonce, tag)
+		userID, matchedPSK, clientPadLen, tagOK = store.Match(ts, clientNonce, maskedPad, tag)
 	}
 	if skew > maxSkew {
 		_ = conn.SetDeadline(time.Time{})
 		return false, newReplayConn(conn, buf[:]), nil, "", ErrClockSkew
 	}
-	if !tagOK {
+	if !tagOK || clientPadLen > maxHandshakePad {
 		_ = conn.SetDeadline(time.Time{})
 		return false, newReplayConn(conn, buf[:]), nil, "", ErrHandshakeFailed
+	}
+
+	if clientPadLen > 0 {
+		padSink := make([]byte, clientPadLen)
+		if _, err := io.ReadFull(conn, padSink); err != nil {
+			_ = conn.SetDeadline(time.Time{})
+			return false, conn, nil, "", ErrHandshakeFailed
+		}
 	}
 
 	if cache != nil && !cache.CheckAndRecord(clientNonce, cur) {
@@ -271,12 +374,20 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 		return false, newReplayConn(conn, buf[:]), nil, "", err
 	}
 	derived := deriveHandshakeKey(matchedPSK)
-	serverTag := computeServerTag(derived, clientNonce, serverNonce)
+	srvPadLen := uint16(cryptoRandInt(serverHandshakeMinP, serverHandshakeMaxP))
+	maskedSrvPad := maskServerPadLen(derived, clientNonce, serverNonce, srvPadLen)
+	serverTag := computeServerTag(derived, clientNonce, serverNonce, srvPadLen)
 
-	var ack [ServerAckSize]byte
+	ack := make([]byte, ServerAckSize+int(srvPadLen))
 	copy(ack[0:NonceSize], serverNonce[:])
-	copy(ack[NonceSize:], serverTag)
-	if _, err := conn.Write(ack[:]); err != nil {
+	copy(ack[NonceSize:NonceSize+2], maskedSrvPad[:])
+	copy(ack[NonceSize+2:ServerAckSize], serverTag)
+	if srvPadLen > 0 {
+		if _, err := io.ReadFull(rand.Reader, ack[ServerAckSize:]); err != nil {
+			return false, conn, nil, "", err
+		}
+	}
+	if _, err := conn.Write(ack); err != nil {
 		return false, conn, nil, "", err
 	}
 	keys := DeriveSessionKeys(matchedPSK, clientNonce, serverNonce)
@@ -299,11 +410,11 @@ func ClientHandshakeSession(conn net.Conn, psk []byte, timeout time.Duration, no
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	envelope, clientNonce, err := BuildClientEnvelope(psk, now())
+	envelope, clientNonce, err := BuildPaddedClientEnvelope(psk, now())
 	if err != nil {
 		return nil, err
 	}
-	if _, err := conn.Write(envelope[:]); err != nil {
+	if _, err := conn.Write(envelope); err != nil {
 		return nil, err
 	}
 
@@ -313,12 +424,21 @@ func ClientHandshakeSession(conn net.Conn, psk []byte, timeout time.Duration, no
 	}
 	var serverNonce [NonceSize]byte
 	copy(serverNonce[:], ack[0:NonceSize])
-	serverTag := ack[NonceSize:]
+	var maskedSrvPad [2]byte
+	copy(maskedSrvPad[:], ack[NonceSize:NonceSize+2])
+	serverTag := ack[NonceSize+2:]
 
 	derived := deriveHandshakeKey(psk)
-	expected := computeServerTag(derived, clientNonce, serverNonce)
-	if !hmac.Equal(serverTag, expected) {
+	srvPadLen := unmaskServerPadLen(derived, clientNonce, serverNonce, maskedSrvPad)
+	expected := computeServerTag(derived, clientNonce, serverNonce, srvPadLen)
+	if !hmac.Equal(serverTag, expected) || srvPadLen > maxHandshakePad {
 		return nil, ErrBadServerAck
+	}
+	if srvPadLen > 0 {
+		padSink := make([]byte, srvPadLen)
+		if _, err := io.ReadFull(conn, padSink); err != nil {
+			return nil, ErrBadServerAck
+		}
 	}
 	return DeriveSessionKeys(psk, clientNonce, serverNonce), nil
 }
