@@ -53,7 +53,7 @@ func TestServerTLSConfigWithH2(t *testing.T) {
 	}
 }
 
-func TestRetiredMuxSessionClosesAfterGracePeriod(t *testing.T) {
+func TestRetiredMuxSessionClosesWhenIdleAfterGracePeriod(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -65,17 +65,23 @@ func TestRetiredMuxSessionClosesAfterGracePeriod(t *testing.T) {
 		t.Fatal(err)
 	}
 	ms := prepareMuxClientSession(ac)
-	// Simulate one lingering idle stream keeping the retired tunnel occupied.
+	// Simulate one active stream keeping the retired tunnel occupied.
 	ms.streams[1] = newMuxStream(1)
 
-	ms.retireAfter(60 * time.Millisecond)
+	ms.retireAfter(40 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
 	if ms.isClosed() {
-		t.Fatal("retired session with active stream should not close immediately")
+		t.Fatal("retired session with active stream must not close while active")
 	}
+	// Once the last stream drains, the grace timer (or stream cleanup) closes it.
+	ms.mu.Lock()
+	delete(ms.streams, 1)
+	ms.mu.Unlock()
+	ms.retireAfter(40 * time.Millisecond)
 	select {
 	case <-ms.doneCh:
 	case <-time.After(time.Second):
-		t.Fatal("expected retired session to close after grace period")
+		t.Fatal("expected idle retired session to close")
 	}
 }
 

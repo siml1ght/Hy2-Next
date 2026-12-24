@@ -32,6 +32,24 @@ const (
 	DefaultQUICProbeTimeout = 2 * time.Second
 )
 
+var defaultQUICMaxIdleNanos atomic.Int64
+
+// SetDefaultQUICMaxIdleTimeout configures the QUIC MaxIdleTimeout from the
+// active -io-timeout (floored at 60s so short tests stay healthy).
+func SetDefaultQUICMaxIdleTimeout(d time.Duration) {
+	if d < 60*time.Second {
+		d = 60 * time.Second
+	}
+	defaultQUICMaxIdleNanos.Store(int64(d))
+}
+
+func getDefaultQUICMaxIdleTimeout() time.Duration {
+	if v := defaultQUICMaxIdleNanos.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return 10 * time.Minute
+}
+
 func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
 	// Disable quic-go's fixed-period PING metronome (keepAlive == 0) so only
 	// MuxClientSession's jittered keepaliveLoop keeps the tunnel alive.
@@ -41,7 +59,7 @@ func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
 		Allow0RTT:                      false,
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
-		MaxIdleTimeout:                 10 * time.Minute,
+		MaxIdleTimeout:                 getDefaultQUICMaxIdleTimeout(),
 		KeepAlivePeriod:                keepAlive,
 		MaxIncomingStreams:             defaultQUICMaxStreamsPerConn,
 		InitialStreamReceiveWindow:     quicInitStreamRecvWin,
@@ -115,7 +133,12 @@ func (q *quicStreamConn) Close() error {
 			q.stream.CancelWrite(0)
 		}
 		if q.closeAll {
-			_ = q.conn.CloseWithError(0, "")
+			// Give queued stream FIN / FrameTypeClose a brief window to flush.
+			conn := q.conn
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				_ = conn.CloseWithError(0, "")
+			}()
 		}
 		if q.onClose != nil {
 			q.onClose()

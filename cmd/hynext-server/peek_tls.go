@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"crypto/tls"
 	"net"
 	"sync"
@@ -30,18 +31,18 @@ func (c *peekPrefixConn) Read(p []byte) (int, error) {
 }
 
 // peekTLSListener inspects the first byte of each accepted TCP connection
-// asynchronously with separate bounds for first-byte peeking and decoy
-// handling so slowloris or plain-HTTP probe floods cannot stall TLS accepts.
+// asynchronously. When the pending peek cap is reached, the oldest silent
+// pending socket is evicted instead of dropping new TLS connections.
 type peekTLSListener struct {
 	net.Listener
 	tlsCfg      *tls.Config
 	peekTimeout time.Duration
 	decoyFn     func(net.Conn)
 
-	peekSem  chan struct{}
 	decoySem chan struct{}
 	outCh    chan net.Conn
 	mu       sync.Mutex
+	pending  *list.List
 	fatalErr error
 	doneCh   chan struct{}
 	once     sync.Once
@@ -60,13 +61,36 @@ func newPeekTLSListener(ln net.Listener, tlsCfg *tls.Config, hsTimeout time.Dura
 		tlsCfg:      tlsCfg,
 		peekTimeout: peekTimeout,
 		decoyFn:     decoyFn,
-		peekSem:     make(chan struct{}, defaultMaxPendingPeeks),
 		decoySem:    make(chan struct{}, defaultMaxActiveDecoys),
 		outCh:       make(chan net.Conn, 64),
+		pending:     list.New(),
 		doneCh:      make(chan struct{}),
 	}
 	go l.acceptLoop()
 	return l
+}
+
+func (l *peekTLSListener) trackPending(raw net.Conn) *list.Element {
+	var evicted net.Conn
+	l.mu.Lock()
+	if l.pending.Len() >= defaultMaxPendingPeeks {
+		if front := l.pending.Front(); front != nil {
+			evicted = front.Value.(net.Conn)
+			l.pending.Remove(front)
+		}
+	}
+	elem := l.pending.PushBack(raw)
+	l.mu.Unlock()
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+	return elem
+}
+
+func (l *peekTLSListener) untrackPending(elem *list.Element) {
+	l.mu.Lock()
+	l.pending.Remove(elem)
+	l.mu.Unlock()
 }
 
 func (l *peekTLSListener) acceptLoop() {
@@ -88,21 +112,17 @@ func (l *peekTLSListener) acceptLoop() {
 			l.Close()
 			return
 		}
-		select {
-		case l.peekSem <- struct{}{}:
-			go l.handleRaw(raw)
-		default:
-			_ = raw.Close()
-		}
+		elem := l.trackPending(raw)
+		go l.handleRaw(raw, elem)
 	}
 }
 
-func (l *peekTLSListener) handleRaw(raw net.Conn) {
+func (l *peekTLSListener) handleRaw(raw net.Conn, elem *list.Element) {
 	var first [1]byte
 	_ = raw.SetReadDeadline(time.Now().Add(l.peekTimeout))
 	n, _ := raw.Read(first[:])
 	_ = raw.SetReadDeadline(time.Time{})
-	<-l.peekSem
+	l.untrackPending(elem)
 
 	if n == 0 {
 		_ = raw.Close()
@@ -154,6 +174,16 @@ func (l *peekTLSListener) Close() error {
 	l.once.Do(func() {
 		close(l.doneCh)
 		err = l.Listener.Close()
+		l.mu.Lock()
+		var toClose []net.Conn
+		for e := l.pending.Front(); e != nil; e = e.Next() {
+			toClose = append(toClose, e.Value.(net.Conn))
+		}
+		l.pending.Init()
+		l.mu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
 		for {
 			select {
 			case c := <-l.outCh:

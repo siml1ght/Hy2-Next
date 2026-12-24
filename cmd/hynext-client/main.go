@@ -47,6 +47,7 @@ func main() {
 		log.Fatalf("hynext-client: %v", err)
 	}
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
+	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 
 	if *uriFlag != "" {
 		prof, err := hynext.ParseShareURI(*uriFlag)
@@ -62,6 +63,9 @@ func main() {
 		*poolSize = prof.PoolSize
 		*tlsInsecure = prof.Insecure
 		*quicObfs = prof.QUICObfs
+		if prof.QUICObfsPSK != "" {
+			*quicObfsPSKFlag = prof.QUICObfsPSK
+		}
 		*burstSmear = prof.BurstSmear
 		*sendHello = prof.SendHello
 		*useMux = prof.Mux

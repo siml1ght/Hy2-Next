@@ -357,7 +357,12 @@ func (c *AEADFrameConn) forceRekeyLocked() error {
 	var epBuf [4]byte
 	nextEpoch := c.sendEpoch + 1
 	binary.BigEndian.PutUint32(epBuf[:], nextEpoch)
-	if err := c.writeSingleFrameLocked(FrameTypeRekey, epBuf[:], FrameHeaderSize+4); err != nil {
+	needed := FrameHeaderSize + len(epBuf)
+	targetBody := needed + cryptoRandInt(32, 256)
+	if targetBody > MaxWireFrameBody {
+		targetBody = MaxWireFrameBody
+	}
+	if err := c.writeSingleFrameLocked(FrameTypeRekey, epBuf[:], targetBody); err != nil {
 		return err
 	}
 	nextKey, nextBase := deriveNextEpoch(c.sendKey, nextEpoch)

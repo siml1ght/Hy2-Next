@@ -45,6 +45,7 @@ func main() {
 		log.Fatalf("hynext-server: %v", err)
 	}
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
+	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 
 	var users *hynext.UserStore
 	if *usersFile != "" {

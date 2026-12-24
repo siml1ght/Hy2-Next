@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -223,6 +224,7 @@ type outboundPacketConn struct {
 	touch    func()
 	inRing   *udpRingQueue
 
+	closed    atomic.Bool
 	closeOnce sync.Once
 	mu        sync.Mutex
 	rDeadline time.Time
@@ -262,6 +264,9 @@ func (p *outboundPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if p.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	frame, err := encodeUDPFrame(addr.String(), b)
 	if err != nil {
 		return 0, err
@@ -289,6 +294,7 @@ func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 func (p *outboundPacketConn) Close() error {
 	p.closeOnce.Do(func() {
+		p.closed.Store(true)
 		p.cancel()
 		p.inRing.Close()
 		_ = p.stream.Close()

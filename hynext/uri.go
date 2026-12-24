@@ -25,6 +25,7 @@ type ClientProfile struct {
 	PoolSize     int
 	Insecure     bool
 	QUICObfs     bool
+	QUICObfsPSK  string
 	BurstSmear   bool
 	SendHello    bool
 	Mux          bool
@@ -72,6 +73,7 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		PoolSize:     2,
 		Insecure:     parseBoolParam(q.Get("insecure"), false),
 		QUICObfs:     parseBoolParam(q.Get("obfs"), true),
+		QUICObfsPSK:  strings.TrimSpace(q.Get("obfs_psk")),
 		BurstSmear:   parseBoolParam(q.Get("smear"), true),
 		SendHello:    parseBoolParam(q.Get("hello"), true),
 		Mux:          parseBoolParam(q.Get("mux"), true),
@@ -148,6 +150,9 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	}
 	if !p.QUICObfs {
 		q.Set("obfs", "0")
+	}
+	if p.QUICObfsPSK != "" {
+		q.Set("obfs_psk", p.QUICObfsPSK)
 	}
 	if !p.BurstSmear {
 		q.Set("smear", "0")

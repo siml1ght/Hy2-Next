@@ -668,7 +668,12 @@ func (m *MuxClientSession) retireAfter(grace time.Duration) {
 		select {
 		case <-m.doneCh:
 		case <-timer.C:
-			m.close()
+			m.mu.Lock()
+			stillEmpty := len(m.streams) == 0
+			m.mu.Unlock()
+			if stillEmpty {
+				m.close()
+			}
 		}
 	}()
 }
