@@ -1,0 +1,182 @@
+package hynext
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// URIScheme is the canonical share link scheme for Hy2-Next profiles.
+const URIScheme = "hynext"
+
+// ClientProfile is a portable, single-URI representation of a Hy2-Next client
+// configuration suitable for share links, QR codes, and sing-box/NekoBox import.
+type ClientProfile struct {
+	Name         string
+	ServerAddr   string
+	PSK          string
+	SNI          string
+	Fingerprint  string
+	Transport    string
+	UDPPortRange string
+	PoolSize     int
+	Insecure     bool
+	QUICObfs     bool
+	BurstSmear   bool
+	SendHello    bool
+	Mux          bool
+	TLSDesync    bool
+}
+
+// ParseShareURI parses and validates a "hynext://<psk>@<host:port>?...#<name>" link.
+func ParseShareURI(raw string) (*ClientProfile, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("hynext: parse URI: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, URIScheme) {
+		return nil, fmt.Errorf("hynext: unsupported URI scheme %q (want %q)", u.Scheme, URIScheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("hynext: URI missing server host:port")
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return nil, fmt.Errorf("hynext: URI host must be host:port (got %q)", u.Host)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("hynext: invalid URI port %q", portStr)
+	}
+	psk := ""
+	if u.User != nil {
+		psk = u.User.Username()
+	}
+	if psk == "" {
+		return nil, errors.New("hynext: URI missing PSK")
+	}
+
+	q := u.Query()
+	p := &ClientProfile{
+		Name:         u.Fragment,
+		ServerAddr:   net.JoinHostPort(host, strconv.Itoa(port)),
+		PSK:          psk,
+		SNI:          q.Get("sni"),
+		Fingerprint:  strings.ToLower(strings.TrimSpace(q.Get("fp"))),
+		Transport:    strings.ToLower(strings.TrimSpace(q.Get("transport"))),
+		UDPPortRange: strings.TrimSpace(q.Get("udp_range")),
+		PoolSize:     2,
+		Insecure:     parseBoolParam(q.Get("insecure"), false),
+		QUICObfs:     parseBoolParam(q.Get("obfs"), true),
+		BurstSmear:   parseBoolParam(q.Get("smear"), true),
+		SendHello:    parseBoolParam(q.Get("hello"), true),
+		Mux:          parseBoolParam(q.Get("mux"), true),
+		TLSDesync:    parseBoolParam(q.Get("desync"), true),
+	}
+	if p.SNI == "" {
+		p.SNI = host
+	}
+	if p.Fingerprint == "" {
+		p.Fingerprint = "auto"
+	}
+	switch p.Fingerprint {
+	case "auto", "chrome", "firefox", "go":
+	default:
+		return nil, fmt.Errorf("hynext: unsupported fp %q in URI", p.Fingerprint)
+	}
+	if p.Transport == "" {
+		p.Transport = "auto"
+	}
+	switch p.Transport {
+	case "auto", "quic", "tcp":
+	default:
+		return nil, fmt.Errorf("hynext: unsupported transport %q in URI", p.Transport)
+	}
+	if rawPool := strings.TrimSpace(q.Get("pool")); rawPool != "" {
+		n, err := strconv.Atoi(rawPool)
+		if err != nil || n < 1 || n > 8 {
+			return nil, fmt.Errorf("hynext: URI pool %q out of range [1, 8]", rawPool)
+		}
+		p.PoolSize = n
+	}
+	if p.UDPPortRange != "" {
+		if _, err := ParsePortRange(p.UDPPortRange); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// FormatShareURI encodes p into a canonical "hynext://..." share link.
+func (p *ClientProfile) FormatShareURI() (string, error) {
+	if p == nil {
+		return "", errors.New("hynext: nil ClientProfile")
+	}
+	if p.ServerAddr == "" || p.PSK == "" {
+		return "", errors.New("hynext: ServerAddr and PSK are required")
+	}
+	if _, _, err := net.SplitHostPort(p.ServerAddr); err != nil {
+		return "", fmt.Errorf("hynext: ServerAddr must be host:port: %w", err)
+	}
+	if p.UDPPortRange != "" {
+		if _, err := ParsePortRange(p.UDPPortRange); err != nil {
+			return "", err
+		}
+	}
+	q := url.Values{}
+	if p.SNI != "" {
+		q.Set("sni", p.SNI)
+	}
+	if p.Fingerprint != "" && p.Fingerprint != "auto" {
+		q.Set("fp", p.Fingerprint)
+	}
+	if p.Transport != "" && p.Transport != "auto" {
+		q.Set("transport", p.Transport)
+	}
+	if p.UDPPortRange != "" {
+		q.Set("udp_range", p.UDPPortRange)
+	}
+	if p.PoolSize > 0 && p.PoolSize != 2 {
+		q.Set("pool", strconv.Itoa(p.PoolSize))
+	}
+	if p.Insecure {
+		q.Set("insecure", "1")
+	}
+	if !p.QUICObfs {
+		q.Set("obfs", "0")
+	}
+	if !p.BurstSmear {
+		q.Set("smear", "0")
+	}
+	if !p.SendHello {
+		q.Set("hello", "0")
+	}
+	if !p.Mux {
+		q.Set("mux", "0")
+	}
+	if !p.TLSDesync {
+		q.Set("desync", "0")
+	}
+	u := &url.URL{
+		Scheme:   URIScheme,
+		User:     url.User(p.PSK),
+		Host:     p.ServerAddr,
+		RawQuery: q.Encode(),
+		Fragment: p.Name,
+	}
+	return u.String(), nil
+}
+
+func parseBoolParam(raw string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
+}

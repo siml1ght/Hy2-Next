@@ -17,6 +17,7 @@ import (
 
 func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:1088", "Local SOCKS5 TCP address to listen on")
+	uriFlag := flag.String("uri", "", "Optional hynext:// share URI (overrides matching CLI flags)")
 	serverAddr := flag.String("server", "", "Remote hynext-server address (host:port)")
 	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with PSK-derived salted scramble")
@@ -38,6 +39,26 @@ func main() {
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
 	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
 	flag.Parse()
+
+	if *uriFlag != "" {
+		prof, err := hynext.ParseShareURI(*uriFlag)
+		if err != nil {
+			log.Fatalf("hynext-client: %v", err)
+		}
+		*serverAddr = prof.ServerAddr
+		*pskFlag = prof.PSK
+		*tlsSNI = prof.SNI
+		*tlsFP = prof.Fingerprint
+		*transport = prof.Transport
+		*udpPortRange = prof.UDPPortRange
+		*poolSize = prof.PoolSize
+		*tlsInsecure = prof.Insecure
+		*quicObfs = prof.QUICObfs
+		*burstSmear = prof.BurstSmear
+		*sendHello = prof.SendHello
+		*useMux = prof.Mux
+		*tlsDesync = prof.TLSDesync
+	}
 
 	if *serverAddr == "" {
 		log.Fatal("hynext-client: -server host:port is required")
