@@ -119,6 +119,9 @@ func TestQUICConfigDisablesFixedPingMetronome(t *testing.T) {
 	if cfg.KeepAlivePeriod != 0 {
 		t.Fatalf("expected KeepAlivePeriod=0 (no fixed 10s QUIC ping metronome), got %v", cfg.KeepAlivePeriod)
 	}
+	if !cfg.DisablePathMTUDiscovery {
+		t.Fatal("expected DisablePathMTUDiscovery=true to avoid 1458B MTU spike and mobile fragmentation")
+	}
 }
 
 func TestClientHelloSplitterRandomizesOffsets(t *testing.T) {

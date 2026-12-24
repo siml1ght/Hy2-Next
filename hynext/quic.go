@@ -35,9 +35,12 @@ const (
 func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
 	// Disable quic-go's fixed-period PING metronome (keepAlive == 0) so only
 	// MuxClientSession's jittered keepaliveLoop keeps the tunnel alive.
+	// DisablePathMTUDiscovery keeps UDP packets safely under PPPoE/mobile MTUs
+	// and leaves room for ObfsPacketConn v2 random trailing padding (no 1458B spike).
 	return &quic.Config{
 		Allow0RTT:                      false,
 		EnableDatagrams:                true,
+		DisablePathMTUDiscovery:        true,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                keepAlive,
 		MaxIncomingStreams:             defaultQUICMaxStreamsPerConn,
