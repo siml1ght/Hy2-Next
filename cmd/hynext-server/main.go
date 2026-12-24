@@ -36,6 +36,7 @@ func main() {
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
 	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
 	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "Upstream dial timeout")
+	statsInterval := flag.Duration("stats-interval", 60*time.Second, "Periodic server stats log interval (0 disables)")
 	flag.Parse()
 
 	var users *hynext.UserStore
@@ -139,6 +140,25 @@ func main() {
 			_ = ln.Close()
 			log.Fatalf("hynext-server: listen QUIC %s: %v", qAddr, err)
 		}
+		srv.SetQUICProbeCounter(qLn.DroppedProbes)
+	}
+
+	if *statsInterval > 0 {
+		go func() {
+			ticker := time.NewTicker(*statsInterval)
+			defer ticker.Stop()
+			var prev hynext.StatsSnapshot
+			for range ticker.C {
+				cur := srv.Stats()
+				if cur == prev {
+					continue
+				}
+				prev = cur
+				log.Printf("hynext-server: stats accepted=%d active=%d tcp=%d quic=%d auth_ok=%d auth_decoy=%d streams=%d udp=%d dropped_probes=%d",
+					cur.AcceptedConns, cur.ActiveConns, cur.TCPConns, cur.QUICConns,
+					cur.AuthOK, cur.AuthDecoy, cur.StreamsOpened, cur.UDPAssocs, cur.DroppedUDPProbes)
+			}
+		}()
 	}
 
 	sigCh := make(chan os.Signal, 1)

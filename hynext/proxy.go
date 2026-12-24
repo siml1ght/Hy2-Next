@@ -63,18 +63,32 @@ type ProxyServerConfig struct {
 // ProxyServer authenticates via Zero-Signature Handshake (with decoy fallback),
 // upgrades to AES-256-GCM mimic framing, and proxies real TCP streams.
 type ProxyServer struct {
-	cfg     ProxyServerConfig
-	cache   *ReplayCache
-	targets chan struct{}
-	dials   chan struct{}
-	ingress chan struct{}
-	queue   queueBudget
-	stats   proxyStats
+	cfg          ProxyServerConfig
+	cache        *ReplayCache
+	targets      chan struct{}
+	dials        chan struct{}
+	ingress      chan struct{}
+	queue        queueBudget
+	stats        proxyStats
+	probeCountFn atomic.Pointer[func() uint64]
+}
+
+// SetQUICProbeCounter attaches a callback returning dropped malformed UDP probes.
+func (s *ProxyServer) SetQUICProbeCounter(fn func() uint64) {
+	if fn == nil {
+		s.probeCountFn.Store(nil)
+		return
+	}
+	s.probeCountFn.Store(&fn)
 }
 
 // Stats returns a race-free snapshot of runtime connection and stream counters.
 func (s *ProxyServer) Stats() StatsSnapshot {
-	return s.stats.snapshot(0)
+	var dropped uint64
+	if p := s.probeCountFn.Load(); p != nil && *p != nil {
+		dropped = (*p)()
+	}
+	return s.stats.snapshot(dropped)
 }
 
 // NewProxyServer constructs a HyNext v0.2 proxy server.

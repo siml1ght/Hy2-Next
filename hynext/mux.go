@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -377,6 +378,9 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 			}
 		}
 	}
+	if negCaps != 0 {
+		log.Printf("hynext-server: mux session caps=0x%x dg=%v", negCaps, dg != nil)
+	}
 
 	streamsMu := sync.Mutex{}
 	streams := make(map[uint32]*muxStream)
@@ -566,6 +570,7 @@ func (m *MuxClientSession) recordThroughput(bytes int64, dur time.Duration) {
 	// ordinary slow websites never tear down a healthy QUIC tunnel.
 	if bytes >= 1_000_000 && prev >= 2_000_000 && sample < 150_000 {
 		m.unhealthy.Store(true)
+		log.Printf("hynext-client: auto-evade triggered bytes=%d dur=%s bps=%d prev_bps=%d", bytes, dur.Round(time.Millisecond), sample, prev)
 		return
 	}
 	if next < slowBulkMinBps {
@@ -573,6 +578,7 @@ func (m *MuxClientSession) recordThroughput(bytes int64, dur time.Duration) {
 		// one slow origin server does not tear down a fast healthy tunnel.
 		if m.slowStreak.Add(1) >= 2 {
 			m.unhealthy.Store(true)
+			log.Printf("hynext-client: mux marked unhealthy (slow streak) bytes=%d dur=%s bps=%d ewma_bps=%d", bytes, dur.Round(time.Millisecond), sample, next)
 		}
 	} else {
 		m.slowStreak.Store(0)
@@ -668,11 +674,16 @@ func (m *MuxClientSession) close() {
 	}
 	_ = m.ac.Close()
 	m.mu.Lock()
+	remaining := len(m.streams)
 	for id, st := range m.streams {
 		st.transportClosed()
 		delete(m.streams, id)
 	}
 	m.mu.Unlock()
+	if remaining > 0 || m.unhealthy.Load() {
+		log.Printf("hynext-client: mux closed active_streams=%d unhealthy=%v draining=%v dg=%v ewma_bps=%d",
+			remaining, m.unhealthy.Load(), m.draining.Load(), m.dg != nil, m.ewmaBps.Load())
+	}
 	if m.onClosed != nil {
 		m.onClosed()
 	}
@@ -1016,6 +1027,10 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 				sess.dgCtx, sess.dgCancel = context.WithCancel(c.ctx)
 			}
 		}
+	}
+	if c.cfg.SendHello {
+		log.Printf("hynext-client: mux ready ver=%d caps=0x%x tls_bind=%v dg=%v",
+			negVer, negCaps, negCaps&CapTLSBind != 0 && isTLSBackedConn(remote), sess.dg != nil)
 	}
 	sess.lastUsed.Store(time.Now().UnixNano())
 	return sess, nil
