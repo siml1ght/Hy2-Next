@@ -357,18 +357,32 @@ func writeStreamDataSmear(ac *AEADFrameConn, streamID uint32, data []byte, smear
 // ServeMuxSession runs the server-side stream multiplexer loop over ac,
 // starting with the already-read first FrameTypeStreamOpen payload.
 func (s *ProxyServer) ServeMuxSession(ac *AEADFrameConn, firstOpenPayload []byte) {
-	s.serveMuxSession(context.Background(), ac, firstOpenPayload)
+	s.serveMuxSessionWithCaps(context.Background(), ac, firstOpenPayload, 0)
 }
 
-func (s *ProxyServer) serveMuxSession(parent context.Context, ac *AEADFrameConn, firstOpenPayload []byte) {
+func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFrameConn, firstOpenPayload []byte, negCaps uint32) {
 	ctx, cancel := context.WithCancel(parent)
 	ac.SetAdaptive(true)
+
+	var dg *datagramMux
+	if negCaps&CapDatagram != 0 {
+		if dgConn, ok := ac.RawConn().(DatagramConn); ok {
+			if dgAEAD, err := NewDatagramAEAD(ac.SessionKeysSnapshot(true), true); err == nil {
+				dg = newDatagramMux(dgConn, dgAEAD)
+				go dg.run(ctx)
+			}
+		}
+	}
+
 	streamsMu := sync.Mutex{}
 	streams := make(map[uint32]*muxStream)
 	var wg sync.WaitGroup
 
 	defer func() {
 		cancel()
+		if dg != nil {
+			dg.close()
+		}
 		_ = ac.Close()
 		streamsMu.Lock()
 		for _, st := range streams {
@@ -423,6 +437,11 @@ func (s *ProxyServer) serveMuxSession(parent context.Context, ac *AEADFrameConn,
 				if st.aborted.Load() || ctx.Err() != nil {
 					return
 				}
+				var dgRing *udpRingQueue
+				if dg != nil {
+					dgRing = dg.register(streamID)
+					defer dg.unregister(streamID)
+				}
 				pipeA, pipeB := net.Pipe()
 				defer pipeA.Close()
 				defer pipeB.Close()
@@ -435,7 +454,7 @@ func (s *ProxyServer) serveMuxSession(parent context.Context, ac *AEADFrameConn,
 				udpWG.Add(1)
 				go func() {
 					defer udpWG.Done()
-					s.serveUDPAssoc(ctx, pipeB, s.cfg.IOTimeout)
+					s.serveUDPAssocWithDG(ctx, pipeB, s.cfg.IOTimeout, dg, streamID, dgRing)
 				}()
 				_, _ = st.relay(ac, pipeA, s.cfg.IOTimeout)
 				_ = pipeA.Close()
@@ -515,9 +534,12 @@ type MuxClientSession struct {
 	burstSmear        bool
 	negotiatedVersion uint16
 	negotiatedCaps    uint32
+	dg                *datagramMux
+	dgCtx             context.Context
+	dgCancel          context.CancelFunc
 	doneCh            chan struct{}
-	onClosed   func()
-	budget     *queueBudget
+	onClosed          func()
+	budget            *queueBudget
 }
 
 func (m *MuxClientSession) recordThroughput(bytes int64, dur time.Duration) {
@@ -594,6 +616,9 @@ func prepareMuxClientSession(ac *AEADFrameConn) *MuxClientSession {
 func (ms *MuxClientSession) start() {
 	go ms.readLoop()
 	go ms.keepaliveLoop()
+	if ms.dg != nil && ms.dgCtx != nil {
+		go ms.dg.run(ms.dgCtx)
+	}
 }
 
 func (m *MuxClientSession) keepaliveLoop() {
@@ -629,6 +654,12 @@ func (m *MuxClientSession) close() {
 		return
 	}
 	close(m.doneCh)
+	if m.dgCancel != nil {
+		m.dgCancel()
+	}
+	if m.dg != nil {
+		m.dg.close()
+	}
 	_ = m.ac.Close()
 	m.mu.Lock()
 	for id, st := range m.streams {
@@ -682,10 +713,27 @@ func (m *MuxClientSession) Relay(local net.Conn, target string, ioTimeout time.D
 
 // The first return value records whether onReady was already invoked.
 func (m *MuxClientSession) relay(local net.Conn, target string, ioTimeout time.Duration, onReady func() error) (bool, error) {
+	if onReady == nil {
+		return m.relayWithDG(local, target, ioTimeout, nil)
+	}
+	return m.relayWithDG(local, target, ioTimeout, func(_ uint32, _ *datagramMux, _ *udpRingQueue) error {
+		return onReady()
+	})
+}
+
+func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout time.Duration, onReady func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue) error) (bool, error) {
 	streamID := m.nextID.Add(1)
 	st := newMuxStream(streamID)
 	st.budget = m.budget
 	st.burstSmear = m.burstSmear && target != udpAssocTarget
+
+	var dg *datagramMux
+	var dgRing *udpRingQueue
+	if target == udpAssocTarget && m.dg != nil {
+		dg = m.dg
+		dgRing = dg.register(streamID)
+		defer dg.unregister(streamID)
+	}
 
 	m.mu.Lock()
 	if m.isClosed() || m.draining.Load() {
@@ -734,7 +782,7 @@ func (m *MuxClientSession) relay(local net.Conn, target string, ioTimeout time.D
 	// Invoke caller's ready hook (e.g. write SOCKS5 success reply) once the
 	// remote stream is accepted.
 	if onReady != nil {
-		if err := onReady(); err != nil {
+		if err := onReady(streamID, dg, dgRing); err != nil {
 			st.reset(m.ac)
 			return true, err
 		}
@@ -945,11 +993,9 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 		}
 		negVer, negCaps = v, caps
 		if negCaps&CapTLSBind != 0 {
-			if binding, berr := ExportTLSChannelBinding(remote); berr == nil && len(binding) > 0 {
-				if err := ac.ApplyTLSBinding(binding); err != nil {
-					_ = remote.Close()
-					return nil, err
-				}
+			if err := applyMandatoryTLSBinding(ac, remote); err != nil {
+				_ = remote.Close()
+				return nil, err
 			}
 		}
 	}
@@ -957,6 +1003,14 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 	sess.burstSmear = c.cfg.BurstSmear
 	sess.negotiatedVersion = negVer
 	sess.negotiatedCaps = negCaps
+	if negCaps&CapDatagram != 0 {
+		if dgConn, ok := remote.(DatagramConn); ok {
+			if dgAEAD, err := NewDatagramAEAD(ac.SessionKeysSnapshot(false), false); err == nil {
+				sess.dg = newDatagramMux(dgConn, dgAEAD)
+				sess.dgCtx, sess.dgCancel = context.WithCancel(c.ctx)
+			}
+		}
+	}
 	sess.lastUsed.Store(time.Now().UnixNano())
 	return sess, nil
 }

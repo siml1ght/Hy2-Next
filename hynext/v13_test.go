@@ -374,3 +374,130 @@ func TestHelloTLSExporterBindingEndToEnd(t *testing.T) {
 		t.Fatalf("expected TLSBIND:OK!, got %q err=%v", string(resp[:n]), err)
 	}
 }
+
+func TestQUICDatagramUDPAssocEndToEnd(t *testing.T) {
+	psk := []byte("quic-dg-udp-assoc-psk-12345")
+	srvTLS, err := ServerQUICTLSConfig("", "", "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qLn, err := ListenQUIC("127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qLn.Close()
+
+	srv, err := NewProxyServer(ProxyServerConfig{
+		PSK:              psk,
+		HandshakeTimeout: 3 * time.Second,
+		IOTimeout:        3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeQUIC(qLn) }()
+
+	// Local UDP echo target.
+	echoPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoPC.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := echoPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echoPC.WriteTo(buf[:n], from)
+		}
+	}()
+	echoAddr := echoPC.LocalAddr().(*net.UDPAddr)
+
+	cli, err := NewSOCKS5Client(SOCKS5ClientConfig{
+		ServerAddr:       qLn.Addr().String(),
+		PSK:              psk,
+		HandshakeTimeout: 3 * time.Second,
+		IOTimeout:        3 * time.Second,
+		Mux:              true,
+		PoolSize:         1,
+		SendHello:        true,
+		DialRemote: func(addr string, timeout time.Duration) (net.Conn, error) {
+			return DialQUIC(addr, "example.com", true, timeout)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cliLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliLn.Close()
+	go func() { _ = cli.Serve(cliLn) }()
+
+	sc, err := net.DialTimeout("tcp", cliLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	_ = sc.SetDeadline(time.Now().Add(4 * time.Second))
+	_, _ = sc.Write([]byte{0x05, 0x01, 0x00})
+	var auth [2]byte
+	if _, err := sc.Read(auth[:]); err != nil {
+		t.Fatal(err)
+	}
+	// SOCKS5 UDP ASSOCIATE (0x03)
+	_, _ = sc.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	var rep [10]byte
+	if _, err := sc.Read(rep[:]); err != nil || rep[1] != 0x00 {
+		t.Fatalf("UDP ASSOCIATE failed: rep=%x err=%v", rep, err)
+	}
+	relayPort := int(rep[8])<<8 | int(rep[9])
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: relayPort}
+
+	appUDP, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appUDP.Close()
+
+	// Send both a small datagram (flies over RFC 9221 QUIC DATAGRAM)
+	// and an oversized datagram (falls back seamlessly to ordered Mux stream).
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"small-datagram", []byte("voice-frame-hello")},
+		{"oversized-fallback", bytes.Repeat([]byte("Z"), 2000)},
+	} {
+		pkt, err := buildSOCKS5UDPHeader(echoAddr.String(), tc.payload)
+		if err != nil {
+			t.Fatalf("%s: build header: %v", tc.name, err)
+		}
+		if _, err := appUDP.WriteTo(pkt, relayAddr); err != nil {
+			t.Fatalf("%s: write: %v", tc.name, err)
+		}
+		_ = appUDP.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp := make([]byte, 4096)
+		n, _, err := appUDP.ReadFrom(resp)
+		if err != nil {
+			t.Fatalf("%s: read echo: %v", tc.name, err)
+		}
+		_, got, err := parseSOCKS5UDPHeader(resp[:n])
+		if err != nil || !bytes.Equal(got, tc.payload) {
+			t.Fatalf("%s: echo mismatch len=%d want=%d err=%v", tc.name, len(got), len(tc.payload), err)
+		}
+	}
+
+	sess, err := cli.getOrCreateMux()
+	if err != nil {
+		t.Fatalf("getOrCreateMux: %v", err)
+	}
+	if sess.dg == nil {
+		t.Fatal("expected live datagramMux to be attached on QUIC session with CapDatagram")
+	}
+}

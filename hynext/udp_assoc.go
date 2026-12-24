@@ -110,6 +110,23 @@ func encodeUDPFrame(addr string, data []byte) ([]byte, error) {
 	return buf, nil
 }
 
+// decodeUDPFrame parses one complete encoded UDP frame from a datagram payload.
+func decodeUDPFrame(frame []byte) (string, []byte, error) {
+	if len(frame) < 4 {
+		return "", nil, errInvalidUDPFrame
+	}
+	addrLen := int(binary.BigEndian.Uint16(frame[0:2]))
+	if addrLen == 0 || addrLen > maxUDPAddrLen || len(frame) < 4+addrLen {
+		return "", nil, errInvalidUDPFrame
+	}
+	addr := string(frame[2 : 2+addrLen])
+	dataLen := int(binary.BigEndian.Uint16(frame[2+addrLen : 4+addrLen]))
+	if dataLen > maxUDPPayload || len(frame) != 4+addrLen+dataLen {
+		return "", nil, errInvalidUDPFrame
+	}
+	return addr, frame[4+addrLen:], nil
+}
+
 // readUDPFrame reads one length-prefixed datagram from r.
 func readUDPFrame(r io.Reader) (string, []byte, error) {
 	var hdr [2]byte
@@ -247,6 +264,10 @@ func buildSOCKS5BindReply(addr *net.UDPAddr) []byte {
 
 // serveUDPAssoc runs the server-side UDP relay over a HyNext stream connection.
 func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTimeout time.Duration) {
+	s.serveUDPAssocWithDG(ctx, stream, ioTimeout, nil, 0, nil)
+}
+
+func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue) {
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		_ = stream.Close()
@@ -266,14 +287,31 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
 
+	var resolverMu sync.Mutex
+	var resolver udpResolver
+	forwardOut := func(target string, data []byte) {
+		if validateTarget(target) != nil {
+			return
+		}
+		resolverMu.Lock()
+		raddr, err := resolver.resolve(assocCtx, target)
+		resolverMu.Unlock()
+		if err != nil {
+			return
+		}
+		_ = pc.SetWriteDeadline(time.Now().Add(ioTimeout))
+		if _, err := pc.WriteTo(data, raddr); err == nil {
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// stream -> outbound UDP
+	// stream -> outbound UDP (used directly on TCP or for oversized QUIC frames)
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		var resolver udpResolver
 		for {
 			_ = stream.SetReadDeadline(time.Now().Add(ioTimeout))
 			target, data, err := readUDPFrame(stream)
@@ -283,24 +321,30 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 				}
 				return
 			}
-			if validateTarget(target) != nil {
-				continue
-			}
-			raddr, err := resolver.resolve(assocCtx, target)
-			if err != nil {
-				if assocCtx.Err() != nil {
-					return
-				}
-				continue
-			}
-			_ = pc.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := pc.WriteTo(data, raddr); err == nil {
-				lastActivity.Store(time.Now().UnixNano())
-			}
+			forwardOut(target, data)
 		}
 	}()
 
-	// inbound UDP -> drop-oldest ring -> stream (never stalls UDP ReadFrom)
+	// QUIC DATAGRAM ring -> outbound UDP (zero head-of-line blocking)
+	if dgRing != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				frame, ok := dgRing.Pop(assocCtx)
+				if !ok {
+					return
+				}
+				target, data, err := decodeUDPFrame(frame)
+				if err != nil {
+					continue
+				}
+				forwardOut(target, data)
+			}
+		}()
+	}
+
+	// inbound UDP -> drop-oldest ring -> QUIC DATAGRAM (with stream fallback for oversized packets)
 	inRing := newUDPRingQueue(defaultUDPRingCap)
 	wg.Add(1)
 	go func() {
@@ -311,6 +355,12 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 			frame, ok := inRing.Pop(assocCtx)
 			if !ok {
 				return
+			}
+			if dg != nil {
+				if err := dg.send(streamID, frame); err == nil {
+					lastActivity.Store(time.Now().UnixNano())
+					continue
+				}
 			}
 			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
 			if _, err := stream.Write(frame); err != nil {
@@ -348,6 +398,10 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 // runClientUDPAssoc bridges a local SOCKS5 UDP socket to a HyNext UDP-assoc stream.
 // It terminates immediately when any side closes (including the TCP control conn, RFC 1928 §6).
 func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration) {
+	runClientUDPAssocWithDG(ctx, ctrlTCP, localUDP, stream, allowedIP, ioTimeout, nil, 0, nil)
+}
+
+func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue) {
 	assocCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer localUDP.Close()
@@ -363,6 +417,23 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 	var clientAddr atomic.Pointer[net.UDPAddr]
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
+
+	deliverToLocal := func(srcAddr string, payload []byte) bool {
+		ca := clientAddr.Load()
+		if ca == nil {
+			return true
+		}
+		pkt, err := buildSOCKS5UDPHeader(srcAddr, payload)
+		if err != nil {
+			return true
+		}
+		_ = localUDP.SetWriteDeadline(time.Now().Add(ioTimeout))
+		if _, err := localUDP.WriteTo(pkt, ca); err != nil {
+			return false
+		}
+		lastActivity.Store(time.Now().UnixNano())
+		return true
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(3)
@@ -385,7 +456,7 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 		}
 	}()
 
-	// local UDP -> drop-oldest ring -> stream (never stalls local UDP ReadFrom)
+	// local UDP -> drop-oldest ring -> QUIC DATAGRAM (with stream fallback for oversized packets)
 	outRing := newUDPRingQueue(defaultUDPRingCap)
 	wg.Add(1)
 	go func() {
@@ -396,6 +467,12 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 			frame, ok := outRing.Pop(assocCtx)
 			if !ok {
 				return
+			}
+			if dg != nil {
+				if err := dg.send(streamID, frame); err == nil {
+					lastActivity.Store(time.Now().UnixNano())
+					continue
+				}
 			}
 			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
 			if _, err := stream.Write(frame); err != nil {
@@ -439,7 +516,29 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 		}
 	}()
 
-	// stream -> local UDP
+	// QUIC DATAGRAM ring -> local UDP (zero head-of-line blocking)
+	if dgRing != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				frame, ok := dgRing.Pop(assocCtx)
+				if !ok {
+					return
+				}
+				srcAddr, payload, err := decodeUDPFrame(frame)
+				if err != nil {
+					continue
+				}
+				if !deliverToLocal(srcAddr, payload) {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+
+	// stream -> local UDP (TCP or oversized QUIC frame fallback)
 	go func() {
 		defer wg.Done()
 		defer cancel()
@@ -452,19 +551,9 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 				}
 				return
 			}
-			ca := clientAddr.Load()
-			if ca == nil {
-				continue
-			}
-			pkt, err := buildSOCKS5UDPHeader(srcAddr, payload)
-			if err != nil {
-				continue
-			}
-			_ = localUDP.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := localUDP.WriteTo(pkt, ca); err != nil {
+			if !deliverToLocal(srcAddr, payload) {
 				return
 			}
-			lastActivity.Store(time.Now().UnixNano())
 		}
 	}()
 

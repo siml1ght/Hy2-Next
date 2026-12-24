@@ -186,3 +186,98 @@ func (d *DatagramAEAD) Open(packet []byte) ([]byte, error) {
 	}
 	return plain, nil
 }
+
+// datagramMux multiplexes unreliable RFC 9221 QUIC DATAGRAM frames across
+// logical UDP stream IDs using [streamID(4)][udpFrame] inside DatagramAEAD.
+type datagramMux struct {
+	conn DatagramConn
+	aead *DatagramAEAD
+
+	mu      sync.RWMutex
+	streams map[uint32]*udpRingQueue
+	closed  bool
+}
+
+func newDatagramMux(conn DatagramConn, aead *DatagramAEAD) *datagramMux {
+	return &datagramMux{
+		conn:    conn,
+		aead:    aead,
+		streams: make(map[uint32]*udpRingQueue),
+	}
+}
+
+func (m *datagramMux) register(streamID uint32) *udpRingQueue {
+	q := newUDPRingQueue(defaultUDPRingCap)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		q.Close()
+		return q
+	}
+	if old, ok := m.streams[streamID]; ok {
+		old.Close()
+	}
+	m.streams[streamID] = q
+	m.mu.Unlock()
+	return q
+}
+
+func (m *datagramMux) unregister(streamID uint32) {
+	m.mu.Lock()
+	q, ok := m.streams[streamID]
+	if ok {
+		delete(m.streams, streamID)
+	}
+	m.mu.Unlock()
+	if ok {
+		q.Close()
+	}
+}
+
+func (m *datagramMux) send(streamID uint32, frame []byte) error {
+	plain := make([]byte, streamIDSize+len(frame))
+	binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
+	copy(plain[streamIDSize:], frame)
+	return m.conn.SendDatagram(m.aead.Seal(plain))
+}
+
+func (m *datagramMux) run(ctx context.Context) {
+	defer m.close()
+	for {
+		pkt, err := m.conn.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		plain, err := m.aead.Open(pkt)
+		if err != nil || len(plain) < streamIDSize {
+			continue
+		}
+		streamID := binary.BigEndian.Uint32(plain[0:streamIDSize])
+		frame := plain[streamIDSize:]
+
+		m.mu.RLock()
+		q := m.streams[streamID]
+		m.mu.RUnlock()
+		if q != nil {
+			q.Push(frame)
+		}
+	}
+}
+
+func (m *datagramMux) close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	queues := make([]*udpRingQueue, 0, len(m.streams))
+	for id, q := range m.streams {
+		queues = append(queues, q)
+		delete(m.streams, id)
+	}
+	m.mu.Unlock()
+	for _, q := range queues {
+		q.Close()
+	}
+}

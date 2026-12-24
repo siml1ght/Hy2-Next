@@ -26,7 +26,7 @@ func main() {
 	hopDuration := flag.Duration("hop-duration", hynext.DefaultHopDuration, "Time interval before rotating mimic profile")
 	hopBytes := flag.Uint64("hop-bytes", hynext.DefaultHopBytes, "Bytes sent before rotating mimic profile")
 	burstSmear := flag.Bool("burst-smear", true, "Split and jitter first 3 KB of each Mux stream against TLS-in-TLS classifiers")
-	sendHello := flag.Bool("hello", false, "Send encrypted FrameTypeHello capability negotiation (requires v1.2+ server)")
+	sendHello := flag.Bool("hello", true, "Send encrypted FrameTypeHello capability negotiation (set false for legacy v1.1 servers)")
 	udpPortRange := flag.String("udp-port-range", "", "Optional UDP port range for QUIC port hopping (e.g. 19400-19499)")
 	useTLS := flag.Bool("tls", true, "Wrap TCP transport in TLS 1.3 (recommended against DPI)")
 	useMux := flag.Bool("mux", true, "Multiplex SOCKS5 streams over persistent tunnel(s)")

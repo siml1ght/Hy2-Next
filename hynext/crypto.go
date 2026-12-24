@@ -403,6 +403,29 @@ func (c *AEADFrameConn) RawConn() net.Conn {
 	return c.conn
 }
 
+// SessionKeysSnapshot returns a copy of the active directional keys mapped to
+// C2S/S2C (reflecting any TLS Exporter binding or rekey already applied).
+func (c *AEADFrameConn) SessionKeysSnapshot(isServer bool) *SessionKeys {
+	c.writeMu.Lock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	defer c.writeMu.Unlock()
+	if isServer {
+		return &SessionKeys{
+			C2SKey:       c.recvKey,
+			S2CKey:       c.sendKey,
+			C2SNonceBase: c.recvNonceBase,
+			S2CNonceBase: c.sendNonceBase,
+		}
+	}
+	return &SessionKeys{
+		C2SKey:       c.sendKey,
+		S2CKey:       c.recvKey,
+		C2SNonceBase: c.sendNonceBase,
+		S2CNonceBase: c.recvNonceBase,
+	}
+}
+
 func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
 	if nextEpoch != c.recvEpoch+1 {
 		return ErrInvalidRekeyEpoch

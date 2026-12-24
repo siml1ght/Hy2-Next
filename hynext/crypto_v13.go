@@ -54,6 +54,34 @@ func ExportTLSChannelBinding(conn net.Conn) ([]byte, error) {
 	}
 }
 
+func isTLSBackedConn(conn net.Conn) bool {
+	switch c := conn.(type) {
+	case *tls.Conn, *utls.UConn, keyingMaterialExporter:
+		return true
+	case *quicStreamConn:
+		return c.conn != nil
+	default:
+		return false
+	}
+}
+
+// applyMandatoryTLSBinding enforces RFC 8446 §7.5 TLS channel binding on
+// TLS-backed connections when CapTLSBind is negotiated. Plain non-TLS net.Conn
+// (used in unit tests) is left unbound.
+func applyMandatoryTLSBinding(ac *AEADFrameConn, conn net.Conn) error {
+	binding, err := ExportTLSChannelBinding(conn)
+	if err != nil {
+		return err
+	}
+	if len(binding) == 0 {
+		if isTLSBackedConn(conn) {
+			return errors.New("hynext: empty TLS exporter channel binding")
+		}
+		return nil
+	}
+	return ac.ApplyTLSBinding(binding)
+}
+
 // DeriveSessionKeysWithBinding mixes optional TLS channel binding material into
 // directional AES-256-GCM session keys. Empty binding equals DeriveSessionKeys.
 func DeriveSessionKeysWithBinding(psk []byte, clientNonce, serverNonce [NonceSize]byte, binding []byte) *SessionKeys {

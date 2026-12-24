@@ -250,6 +250,7 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 	}
 	// Optional encrypted version/capability negotiation (v1.2+ clients).
 	// Legacy v1.1 clients skip Hello and send StreamOpen/Connect directly.
+	var negCaps uint32
 	if ft == FrameTypeHello {
 		ver, caps, herr := DecodeHello(payload)
 		if herr != nil {
@@ -258,15 +259,13 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		if ver > ProtocolVersion {
 			ver = ProtocolVersion
 		}
-		negCaps := caps & DefaultCaps
+		negCaps = caps & DefaultCaps
 		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ver, negCaps)); err != nil {
 			return
 		}
 		if negCaps&CapTLSBind != 0 {
-			if binding, berr := ExportTLSChannelBinding(nextConn); berr == nil && len(binding) > 0 {
-				if err := ac.ApplyTLSBinding(binding); err != nil {
-					return
-				}
+			if err := applyMandatoryTLSBinding(ac, nextConn); err != nil {
+				return
 			}
 		}
 		ft, payload, _, err = ac.ReadFrame()
@@ -275,7 +274,7 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		}
 	}
 	if ft == FrameTypeStreamOpen {
-		s.serveMuxSession(ctx, ac, payload)
+		s.serveMuxSessionWithCaps(ctx, ac, payload, negCaps)
 		return
 	}
 	if ft != FrameTypeConnect {
@@ -691,7 +690,20 @@ func (c *SOCKS5Client) handleUDPAssociate(local net.Conn, requestedAddr string) 
 			}
 			pipeA, pipeB = net.Pipe()
 			var replied bool
-			replied, relayErr = sess.relay(pipeA, udpAssocTarget, c.cfg.IOTimeout, onReady)
+			replied, relayErr = sess.relayWithDG(pipeA, udpAssocTarget, c.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue) error {
+				_ = local.SetDeadline(time.Time{})
+				_ = local.SetWriteDeadline(time.Now().Add(c.cfg.IOTimeout))
+				if _, err := local.Write(reply); err != nil {
+					return err
+				}
+				started.Store(true)
+				clientWG.Add(1)
+				go func() {
+					defer clientWG.Done()
+					runClientUDPAssocWithDG(c.ctx, local, localUDP, pipeB, allowedIP, c.cfg.IOTimeout, dg, streamID, dgRing)
+				}()
+				return nil
+			})
 			_ = pipeA.Close()
 			_ = pipeB.Close()
 			if replied {
