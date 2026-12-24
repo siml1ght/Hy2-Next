@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -642,10 +643,21 @@ func (c *AEADFrameConn) writeSingleFrameLocked(frameType byte, payload []byte, t
 
 // A timeout at a frame boundary is retryable while the other direction is busy.
 // PAD alone must not keep a dead peer alive.
+// Never retry instant timeout errors (such as *quic.IdleTimeoutError on a dead
+// QUIC connection), which would otherwise spin at 100% CPU until c.timeout.
 func (c *AEADFrameConn) readActiveFrame() (byte, []byte, int, error) {
 	for {
+		start := time.Now()
 		ft, p, size, err := c.ReadFrame()
-		if !isTimeoutErr(err) || time.Since(time.Unix(0, c.lastDataWrite.Load())) >= c.timeout {
+		if !isTimeoutErr(err) {
+			return ft, p, size, err
+		}
+		// Only retry genuine per-call SetReadDeadline expirations; an instant
+		// timeout (e.g. closed/idle-timed-out QUIC conn) is fatal.
+		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) < c.timeout/2 {
+			return ft, p, size, err
+		}
+		if time.Since(time.Unix(0, c.lastDataWrite.Load())) >= c.timeout {
 			return ft, p, size, err
 		}
 	}

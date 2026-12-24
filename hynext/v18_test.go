@@ -77,3 +77,40 @@ func TestRetiredMuxSessionClosesAfterGracePeriod(t *testing.T) {
 		t.Fatal("expected retired session to close after grace period")
 	}
 }
+
+type instantTimeoutConn struct {
+	net.Conn
+	reads int
+}
+
+type fakeQUICIdleTimeoutErr struct{}
+
+func (fakeQUICIdleTimeoutErr) Error() string   { return "timeout: no recent network activity" }
+func (fakeQUICIdleTimeoutErr) Timeout() bool   { return true }
+func (fakeQUICIdleTimeoutErr) Temporary() bool { return true }
+
+func (c *instantTimeoutConn) Read([]byte) (int, error) {
+	c.reads++
+	return 0, fakeQUICIdleTimeoutErr{}
+}
+func (c *instantTimeoutConn) SetReadDeadline(time.Time) error { return nil }
+func (c *instantTimeoutConn) Close() error                    { return nil }
+
+func TestReadActiveFrameNeverSpinsOnQUICIdleTimeout(t *testing.T) {
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("nospin-psk"), cn, sn)
+	ic := &instantTimeoutConn{}
+	ac, err := NewAEADFrameConn(ic, DefaultMimicProfile(), keys, true, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ac.lastDataWrite.Store(time.Now().UnixNano())
+	start := time.Now()
+	_, _, _, err = ac.readActiveFrame()
+	if err == nil {
+		t.Fatal("expected error from dead QUIC idle timeout conn")
+	}
+	if ic.reads != 1 || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("readActiveFrame spun: reads=%d elapsed=%v", ic.reads, time.Since(start))
+	}
+}
