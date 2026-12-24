@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -48,5 +49,31 @@ func TestServerTLSConfigWithH2(t *testing.T) {
 	}
 	if len(cfg.NextProtos) != 2 || cfg.NextProtos[0] != "h2" || cfg.NextProtos[1] != "http/1.1" {
 		t.Fatalf("unexpected NextProtos: %v", cfg.NextProtos)
+	}
+}
+
+func TestRetiredMuxSessionClosesAfterGracePeriod(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("retire-grace-psk"), cn, sn)
+	ac, err := NewAEADFrameConn(c1, DefaultMimicProfile(), keys, false, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := prepareMuxClientSession(ac)
+	// Simulate one lingering idle stream keeping the retired tunnel occupied.
+	ms.streams[1] = newMuxStream(1)
+
+	ms.retireAfter(60 * time.Millisecond)
+	if ms.isClosed() {
+		t.Fatal("retired session with active stream should not close immediately")
+	}
+	select {
+	case <-ms.doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected retired session to close after grace period")
 	}
 }

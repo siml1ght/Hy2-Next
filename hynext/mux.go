@@ -23,6 +23,10 @@ const (
 	// transfer (>= 512 KB) falls below 250 KB/s.
 	slowBulkMinBytes int64 = 512 * 1024
 	slowBulkMinBps   int64 = 250 * 1024
+
+	// Cap lifetime of retired (churned/unhealthy) tunnels so lingering idle
+	// streams never accumulate dozens of zombie QUIC connections on the VPS.
+	defaultRetireGrace = 60 * time.Second
 )
 
 func abortConn(c net.Conn) {
@@ -623,15 +627,33 @@ func (m *MuxClientSession) isHealthy() bool {
 }
 
 // retire marks the session draining so no new streams are assigned to it,
-// closing it immediately if idle or once the last active stream finishes.
+// closing it immediately if idle, when the last active stream finishes, or
+// once the bounded grace window expires (preventing zombie QUIC accumulation).
 func (m *MuxClientSession) retire() {
+	m.retireAfter(defaultRetireGrace)
+}
+
+func (m *MuxClientSession) retireAfter(grace time.Duration) {
 	m.draining.Store(true)
 	m.mu.Lock()
 	empty := len(m.streams) == 0
 	m.mu.Unlock()
 	if empty {
 		m.close()
+		return
 	}
+	if grace <= 0 {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-m.doneCh:
+		case <-timer.C:
+			m.close()
+		}
+	}()
 }
 
 func newMuxClientSession(ac *AEADFrameConn, onClosed func()) *MuxClientSession {
