@@ -487,8 +487,8 @@ func (s *ProxyServer) serveMuxSession(parent context.Context, ac *AEADFrameConn,
 			if ok {
 				st.receive(ac, ft, data)
 			}
-		case FrameTypePad:
-			if ac.WriteControlFrame(FrameTypePad, nil) != nil {
+		case FrameTypePad, FrameTypeRekey:
+			if ft == FrameTypePad && ac.WriteControlFrame(FrameTypePad, nil) != nil {
 				return
 			}
 		case FrameTypeClose:
@@ -511,9 +511,11 @@ type MuxClientSession struct {
 	slowStreak atomic.Int32
 	ewmaBps    atomic.Int64
 	lastUsed   atomic.Int64
-	churnAt    time.Time
-	burstSmear bool
-	doneCh     chan struct{}
+	churnAt           time.Time
+	burstSmear        bool
+	negotiatedVersion uint16
+	negotiatedCaps    uint32
+	doneCh            chan struct{}
 	onClosed   func()
 	budget     *queueBudget
 }
@@ -658,7 +660,7 @@ func (m *MuxClientSession) readLoop() {
 			if ok {
 				st.receive(m.ac, ft, data)
 			}
-		case FrameTypePad:
+		case FrameTypePad, FrameTypeRekey:
 			continue
 		case FrameTypeClose:
 			return
@@ -924,8 +926,29 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 		return nil, err
 	}
 	attachHopper(ac, c.cfg.HopProfiles, c.cfg.HopDuration, c.cfg.HopBytes)
+	var negVer uint16
+	var negCaps uint32
+	if c.cfg.SendHello {
+		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ProtocolVersion, DefaultCaps)); err != nil {
+			_ = remote.Close()
+			return nil, err
+		}
+		ft, payload, _, err := ac.ReadFrame()
+		if err != nil || ft != FrameTypeHello {
+			_ = remote.Close()
+			return nil, ErrHandshakeFailed
+		}
+		v, caps, herr := DecodeHello(payload)
+		if herr != nil {
+			_ = remote.Close()
+			return nil, herr
+		}
+		negVer, negCaps = v, caps
+	}
 	sess := prepareMuxClientSession(ac)
 	sess.burstSmear = c.cfg.BurstSmear
+	sess.negotiatedVersion = negVer
+	sess.negotiatedCaps = negCaps
 	sess.lastUsed.Store(time.Now().UnixNano())
 	return sess, nil
 }

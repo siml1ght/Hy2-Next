@@ -42,6 +42,8 @@ const (
 	FrameTypeStreamReset byte = 0x0a
 	// Hello negotiates inner protocol version and capabilities inside AEAD.
 	FrameTypeHello byte = 0x0b
+	// Rekey rotates directional AES-256-GCM session keys inside a live tunnel.
+	FrameTypeRekey byte = 0x0c
 
 	// AdaptiveBulkThresholdBytes switches framing from shaped initial records
 	// to larger bulk records after the first 32 KB window.
@@ -118,9 +120,13 @@ type AEADFrameConn struct {
 	timeout time.Duration
 
 	sendAEAD      cipher.AEAD
+	sendKey       [AES256KeySize]byte
 	sendNonceBase [GCMNonceSize]byte
+	sendEpoch     uint32
 	sendSeq       uint64
 	sendBytes     uint64
+	epochBytes    uint64
+	rekeyBytes    uint64
 	writeFailed   bool
 	lastDataWrite atomic.Int64
 	hopStart      time.Time
@@ -130,7 +136,9 @@ type AEADFrameConn struct {
 	writeMu       sync.Mutex
 
 	recvAEAD      cipher.AEAD
+	recvKey       [AES256KeySize]byte
 	recvNonceBase [GCMNonceSize]byte
+	recvEpoch     uint32
 	recvSeq       uint64
 	readMu        sync.Mutex
 }
@@ -170,8 +178,11 @@ func NewAEADFrameConn(conn net.Conn, profile *MimicProfile, keys *SessionKeys, i
 		profile:       profile,
 		timeout:       timeout,
 		sendAEAD:      sendAEAD,
+		sendKey:       sendKey,
 		sendNonceBase: sendBase,
+		rekeyBytes:    defaultRekeyBytes,
 		recvAEAD:      recvAEAD,
+		recvKey:       recvKey,
 		recvNonceBase: recvBase,
 	}, nil
 }
@@ -307,6 +318,72 @@ func (c *AEADFrameConn) WriteClose() error {
 	return c.WriteControlFrame(FrameTypeClose, nil)
 }
 
+// SendEpoch returns the current AES-256-GCM sending key epoch.
+func (c *AEADFrameConn) SendEpoch() uint32 {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.sendEpoch
+}
+
+// RecvEpoch returns the current AES-256-GCM receiving key epoch.
+func (c *AEADFrameConn) RecvEpoch() uint32 {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	return c.recvEpoch
+}
+
+// ForceRekey immediately rotates the outgoing AES-256-GCM key by sending an
+// encrypted FrameTypeRekey under the current key and switching send state.
+func (c *AEADFrameConn) ForceRekey() error {
+	var epBuf [4]byte
+	c.writeMu.Lock()
+	nextEpoch := c.sendEpoch + 1
+	binary.BigEndian.PutUint32(epBuf[:], nextEpoch)
+	c.writeMu.Unlock()
+
+	if err := c.WriteControlFrame(FrameTypeRekey, epBuf[:]); err != nil {
+		return err
+	}
+	return c.rotateSendKeyLocked(nextEpoch)
+}
+
+func (c *AEADFrameConn) rotateSendKeyLocked(nextEpoch uint32) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if nextEpoch <= c.sendEpoch {
+		return nil
+	}
+	nextKey, nextBase := deriveNextEpoch(c.sendKey, nextEpoch)
+	nextAEAD, err := newAES256GCM(nextKey)
+	if err != nil {
+		return err
+	}
+	c.sendAEAD = nextAEAD
+	c.sendKey = nextKey
+	c.sendNonceBase = nextBase
+	c.sendEpoch = nextEpoch
+	c.sendSeq = 0
+	c.epochBytes = 0
+	return nil
+}
+
+func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
+	if nextEpoch != c.recvEpoch+1 {
+		return ErrInvalidRekeyEpoch
+	}
+	nextKey, nextBase := deriveNextEpoch(c.recvKey, nextEpoch)
+	nextAEAD, err := newAES256GCM(nextKey)
+	if err != nil {
+		return err
+	}
+	c.recvAEAD = nextAEAD
+	c.recvKey = nextKey
+	c.recvNonceBase = nextBase
+	c.recvEpoch = nextEpoch
+	c.recvSeq = 0
+	return nil
+}
+
 func (c *AEADFrameConn) writeSingleFrame(frameType byte, payload []byte, targetBody int) error {
 	padLen := targetBody - FrameHeaderSize - len(payload)
 	if padLen < 0 {
@@ -351,6 +428,7 @@ func (c *AEADFrameConn) writeSingleFrame(frameType byte, payload []byte, targetB
 	seq := c.sendSeq
 	c.sendSeq++
 	c.sendBytes += uint64(len(payload))
+	c.epochBytes += uint64(len(payload))
 	c.maybeHopLocked(uint64(len(payload)))
 
 	wirePtr := aeadBufPool.Get().(*[]byte)
@@ -465,6 +543,15 @@ func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 		return 0, nil, 0, fmt.Errorf("%w: payload_len %d > body %d", ErrInvalidFrame, payloadLen, len(plain))
 	}
 	switch frameType {
+	case FrameTypeRekey:
+		if payloadLen != 4 {
+			return 0, nil, 0, ErrInvalidRekeyEpoch
+		}
+		nextEpoch := binary.BigEndian.Uint32(plain[FrameHeaderSize : FrameHeaderSize+4])
+		if err := c.rotateRecvKeyLocked(nextEpoch); err != nil {
+			return 0, nil, 0, err
+		}
+		return frameType, nil, len(plain), nil
 	case FrameTypeData, FrameTypePad, FrameTypeClose, FrameTypeConnect, FrameTypeConnectOK,
 		FrameTypeStreamOpen, FrameTypeStreamOK, FrameTypeStreamData, FrameTypeStreamClose, FrameTypeStreamReset, FrameTypeHello:
 	default:

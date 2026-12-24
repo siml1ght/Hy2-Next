@@ -38,6 +38,7 @@ func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
 	}
 	return &quic.Config{
 		Allow0RTT:                      false,
+		EnableDatagrams:                true,
 		MaxIdleTimeout:                 60 * time.Second,
 		KeepAlivePeriod:                keepAlive,
 		MaxIncomingStreams:             defaultQUICMaxStreamsPerConn,
@@ -93,6 +94,10 @@ func (q *quicStreamConn) RemoteAddr() net.Addr               { return q.conn.Rem
 func (q *quicStreamConn) SetDeadline(t time.Time) error      { return q.stream.SetDeadline(t) }
 func (q *quicStreamConn) SetReadDeadline(t time.Time) error  { return q.stream.SetReadDeadline(t) }
 func (q *quicStreamConn) SetWriteDeadline(t time.Time) error { return q.stream.SetWriteDeadline(t) }
+func (q *quicStreamConn) SendDatagram(p []byte) error         { return q.conn.SendDatagram(p) }
+func (q *quicStreamConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return q.conn.ReceiveDatagram(ctx)
+}
 
 func (q *quicStreamConn) Close() error {
 	var err error

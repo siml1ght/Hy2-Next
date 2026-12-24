@@ -396,6 +396,8 @@ func relayBidirectional(tcpConn net.Conn, ac *AEADFrameConn, ioTimeout time.Dura
 					return
 				}
 				continue
+			case FrameTypeRekey:
+				continue
 			case FrameTypeClose:
 				if tc, ok := tcpConn.(interface{ CloseWrite() error }); ok {
 					if err := tc.CloseWrite(); err != nil {
@@ -426,6 +428,7 @@ type SOCKS5ClientConfig struct {
 	HopDuration      time.Duration
 	HopBytes         uint64
 	BurstSmear       bool
+	SendHello        bool
 	HandshakeTimeout time.Duration
 	IOTimeout        time.Duration
 	// Mux multiplexes multiple SOCKS5 streams over persistent tunnel(s).
