@@ -19,11 +19,12 @@ type ClientHelloSplitter struct {
 	ChunkDelay  time.Duration
 }
 
-// NewClientHelloSplitter creates a splitter with sensible defaults.
+// NewClientHelloSplitter creates a splitter with randomized per-connection
+// split offset and inter-chunk delay to avoid a static TCP desync signature.
 func NewClientHelloSplitter() *ClientHelloSplitter {
 	return &ClientHelloSplitter{
-		SplitOffset: 5, // splits right after TLS record header; adds mid-payload split below
-		ChunkDelay:  defaultDesyncDelay,
+		SplitOffset: 0, // 0 => randomized in [2, 9] per handshake
+		ChunkDelay:  0, // 0 => randomized in [1ms, 6ms] per chunk
 	}
 }
 
@@ -39,9 +40,14 @@ func (s *ClientHelloSplitter) TransformOutbound(packet []byte) ([][]byte, error)
 	}
 	first := s.SplitOffset
 	if first <= 0 || first >= len(packet)-1 {
-		first = 5
+		first = cryptoRandInt(2, min(9, len(packet)-2))
 	}
+	midLo := max(first+1, len(packet)/3)
+	midHi := min(len(packet)-2, (len(packet)*2)/3)
 	mid := len(packet) / 2
+	if midHi > midLo {
+		mid = cryptoRandInt(midLo, midHi)
+	}
 	if mid <= first || mid >= len(packet)-1 {
 		return [][]byte{packet[:first], packet[first:]}, nil
 	}
@@ -95,8 +101,12 @@ func (c *desyncConn) Write(p []byte) (int, error) {
 		if n != len(ch) {
 			return written, io.ErrShortWrite
 		}
-		if i < len(chunks)-1 && delay > 0 {
-			time.Sleep(delay)
+		if i < len(chunks)-1 {
+			d := delay
+			if d <= 0 {
+				d = cryptoRandDuration(time.Millisecond, 6*time.Millisecond)
+			}
+			time.Sleep(d)
 		}
 	}
 	return written, nil

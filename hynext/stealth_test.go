@@ -250,7 +250,7 @@ func TestAbortedStreamDuringSmearKeepsTunnelAlive(t *testing.T) {
 	l1, l2 := net.Pipe()
 	defer l1.Close()
 	defer l2.Close()
-	_, err = stA.relay(acCli, l1, time.Second)
+	_, _, err = stA.relay(acCli, l1, time.Second)
 	if err == nil {
 		t.Fatal("expected aborted stream A to return error")
 	}

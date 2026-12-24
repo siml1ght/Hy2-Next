@@ -218,10 +218,22 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	var buf [ClientEnvelopeSize]byte
-	n, err := io.ReadFull(conn, buf[:])
-	if err != nil {
-		_ = conn.SetDeadline(time.Time{})
-		return false, newReplayConn(conn, buf[:n]), nil, "", ErrHandshakeFailed
+	got := 0
+	for got < ClientEnvelopeSize {
+		n, err := conn.Read(buf[got:])
+		if n > 0 {
+			got += n
+			// Immediately hand plain HTTP/HTTP2 active probes (< 56 bytes, e.g.
+			// "GET / HTTP/1.0\r\n\r\n") to DecoyHandler without a 5s stall.
+			if got < ClientEnvelopeSize && looksLikePlainHTTPProbe(buf[:got]) {
+				_ = conn.SetDeadline(time.Time{})
+				return false, newReplayConn(conn, buf[:got]), nil, "", ErrHandshakeFailed
+			}
+		}
+		if err != nil {
+			_ = conn.SetDeadline(time.Time{})
+			return false, newReplayConn(conn, buf[:got]), nil, "", ErrHandshakeFailed
+		}
 	}
 
 	var clientNonce [NonceSize]byte
@@ -309,4 +321,19 @@ func ClientHandshakeSession(conn net.Conn, psk []byte, timeout time.Duration, no
 		return nil, ErrBadServerAck
 	}
 	return DeriveSessionKeys(psk, clientNonce, serverNonce), nil
+}
+
+func looksLikePlainHTTPProbe(b []byte) bool {
+	if len(b) >= 4 {
+		switch string(b[:4]) {
+		case "GET ", "HEAD", "POST", "PUT ", "OPTI", "DELE", "PATC", "PRI ":
+			return true
+		}
+	}
+	for i := 0; i+3 < len(b); i++ {
+		if b[i] == '\r' && b[i+1] == '\n' && b[i+2] == '\r' && b[i+3] == '\n' {
+			return true
+		}
+	}
+	return false
 }

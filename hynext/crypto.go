@@ -303,13 +303,22 @@ func (c *AEADFrameConn) WriteData(data []byte) (FrameStats, error) {
 	return stats, nil
 }
 
-// WriteControlFrame encrypts and writes a control frame (CONNECT, CONNECT_OK, CLOSE, PAD).
+// WriteControlFrame encrypts and writes a control frame (CONNECT, CONNECT_OK, CLOSE, PAD)
+// with randomized padding length so idle keepalives and control exchanges never emit
+// a constant-size beacon (e.g. symmetric 274B <-> 274B pings).
 func (c *AEADFrameConn) WriteControlFrame(frameType byte, payload []byte) error {
 	needed := FrameHeaderSize + len(payload)
 	if needed > MaxWireFrameBody {
 		return fmt.Errorf("%w: control payload too large (%d)", ErrInvalidFrame, len(payload))
 	}
-	targetBody := max(needed, min(256, c.currentProfile().PickFrameSize()))
+	maxPad := 240
+	if needed < 256 && needed+maxPad > 256 {
+		maxPad = 256 - needed
+	}
+	targetBody := needed + cryptoRandInt(16, max(16, maxPad))
+	if targetBody > MaxWireFrameBody {
+		targetBody = MaxWireFrameBody
+	}
 	return c.writeSingleFrame(frameType, payload, targetBody)
 }
 
@@ -453,6 +462,101 @@ func (c *AEADFrameConn) writeSingleFrame(frameType byte, payload []byte, targetB
 		return c.forceRekeyLocked()
 	}
 	return nil
+}
+
+// writeSingleStreamFrame encodes [streamID(4)][chunk] directly into the pooled
+// plaintext buffer, eliminating the per-frame 16 KB encodeStreamFrame allocation.
+func (c *AEADFrameConn) writeSingleStreamFrame(streamID uint32, chunk []byte, targetBody int) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	payloadLen := streamIDSize + len(chunk)
+	padLen := targetBody - FrameHeaderSize - payloadLen
+	if padLen < 0 {
+		return fmt.Errorf("%w: payload %d exceeds body %d", ErrInvalidFrame, payloadLen, targetBody)
+	}
+	cipherLen := targetBody + GCMTagSize
+	if cipherLen > math.MaxUint16 {
+		return fmt.Errorf("%w: encrypted frame length %d exceeds uint16", ErrInvalidFrame, cipherLen)
+	}
+	if c.writeFailed {
+		return ErrStreamClosed
+	}
+	if c.sendSeq == math.MaxUint64 {
+		return ErrNonceExhaust
+	}
+
+	plainPtr := aeadBufPool.Get().(*[]byte)
+	plainBuf := *plainPtr
+	if cap(plainBuf) < targetBody {
+		plainBuf = make([]byte, targetBody)
+	} else {
+		plainBuf = plainBuf[:targetBody]
+	}
+	defer func() {
+		*plainPtr = plainBuf
+		aeadBufPool.Put(plainPtr)
+	}()
+
+	plainBuf[0] = FrameTypeStreamData
+	binary.BigEndian.PutUint16(plainBuf[1:3], uint16(payloadLen))
+	binary.BigEndian.PutUint32(plainBuf[3:7], streamID)
+	copy(plainBuf[7:7+len(chunk)], chunk)
+	if padLen > 0 {
+		if err := c.profile.FillPadding(plainBuf[7+len(chunk):]); err != nil {
+			return err
+		}
+	}
+
+	if err := c.sealAndWriteLocked(FrameTypeStreamData, payloadLen, plainBuf); err != nil {
+		return err
+	}
+	if c.rekeyBytes > 0 && c.epochBytes >= c.rekeyBytes {
+		return c.forceRekeyLocked()
+	}
+	return nil
+}
+
+func (c *AEADFrameConn) sealAndWriteLocked(frameType byte, payloadLen int, plainBuf []byte) error {
+	cipherLen := len(plainBuf) + GCMTagSize
+	seq := c.sendSeq
+	c.sendSeq++
+	c.sendBytes += uint64(payloadLen)
+	c.epochBytes += uint64(payloadLen)
+	c.maybeHopLocked(uint64(payloadLen))
+
+	wirePtr := aeadBufPool.Get().(*[]byte)
+	wireBuf := *wirePtr
+	totalWire := 2 + cipherLen
+	if cap(wireBuf) < totalWire {
+		wireBuf = make([]byte, 2, totalWire)
+	} else {
+		wireBuf = wireBuf[:2]
+	}
+	defer func() {
+		*wirePtr = wireBuf
+		aeadBufPool.Put(wirePtr)
+	}()
+
+	binary.BigEndian.PutUint16(wireBuf[0:2], uint16(cipherLen))
+	var aad [10]byte
+	copy(aad[0:2], wireBuf[0:2])
+	binary.BigEndian.PutUint64(aad[2:10], seq)
+
+	nonce := makeNonce(c.sendNonceBase, seq)
+	wireBuf = c.sendAEAD.Seal(wireBuf, nonce[:], plainBuf, aad[:])
+
+	_ = c.conn.SetWriteDeadline(time.Now().Add(c.timeout))
+	n, err := c.conn.Write(wireBuf)
+	if err == nil && n != len(wireBuf) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		c.writeFailed = true
+		_ = c.conn.Close()
+	} else if frameType == FrameTypeStreamData || frameType == FrameTypeData {
+		c.lastDataWrite.Store(time.Now().UnixNano())
+	}
+	return err
 }
 
 func (c *AEADFrameConn) writeSingleFrameLocked(frameType byte, payload []byte, targetBody int) error {

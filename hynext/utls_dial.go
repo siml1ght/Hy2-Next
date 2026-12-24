@@ -107,12 +107,12 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 		return nil, fmt.Errorf("hynext: build uTLS state: %w", err)
 	}
 	uCfg.MinVersion = utls.VersionTLS13
+	// Preserve the browser's genuine SupportedVersionsExtension (including GREASE
+	// and TLS 1.2 offer) so JA4 matches real Chrome/Firefox; TLS 1.3 is strictly
+	// enforced after the handshake completes below.
 	for _, ext := range uConn.Extensions {
-		switch e := ext.(type) {
-		case *utls.ALPNExtension:
+		if e, ok := ext.(*utls.ALPNExtension); ok {
 			e.AlpnProtocols = []string{"http/1.1"}
-		case *utls.SupportedVersionsExtension:
-			e.Versions = []uint16{utls.VersionTLS13}
 		}
 	}
 	if err := uConn.Handshake(); err != nil {

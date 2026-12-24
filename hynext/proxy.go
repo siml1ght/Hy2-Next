@@ -716,7 +716,7 @@ func (c *SOCKS5Client) handleUDPAssociate(local net.Conn, requestedAddr string) 
 			}
 			pipeA, pipeB = net.Pipe()
 			var replied bool
-			replied, relayErr = sess.relayWithDG(pipeA, udpAssocTarget, c.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue) error {
+			replied, relayErr = sess.relayWithDG(pipeA, udpAssocTarget, c.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error {
 				_ = local.SetDeadline(time.Time{})
 				_ = local.SetWriteDeadline(time.Now().Add(c.cfg.IOTimeout))
 				if _, err := local.Write(reply); err != nil {
@@ -726,7 +726,7 @@ func (c *SOCKS5Client) handleUDPAssociate(local net.Conn, requestedAddr string) 
 				clientWG.Add(1)
 				go func() {
 					defer clientWG.Done()
-					runClientUDPAssocWithDG(c.ctx, local, localUDP, pipeB, allowedIP, c.cfg.IOTimeout, dg, streamID, dgRing)
+					runClientUDPAssocWithDG(c.ctx, local, localUDP, pipeB, allowedIP, c.cfg.IOTimeout, dg, streamID, dgRing, touch)
 				}()
 				return nil
 			})

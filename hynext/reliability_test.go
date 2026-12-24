@@ -554,7 +554,7 @@ func TestRecoveryAndRateCap(t *testing.T) {
 	}
 	cc.OnCongestionEvent(1, 1200, 1200)
 	window := cc.GetCongestionWindow()
-	cc.windowStart = time.Now().Add(-time.Second)
+	cc.windowStart = now.Add(-time.Second)
 	cc.OnPacketAcked(5, 1200, 1200, now)
 	if !cc.InRecovery() || cc.GetCongestionWindow() != window {
 		t.Fatal("old ACK undid backoff")

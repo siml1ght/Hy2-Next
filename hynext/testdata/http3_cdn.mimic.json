@@ -7,15 +7,20 @@
     "min_frame": 160,
     "max_frame": 1280,
     "target_buckets": [
-      { "size": 256, "weight": 20 },
-      { "size": 512, "weight": 25 },
-      { "size": 1024, "weight": 30 },
-      { "size": 1280, "weight": 25 }
+      { "size": 272, "weight": 20 },
+      { "size": 536, "weight": 25 },
+      { "size": 984, "weight": 30 },
+      { "size": 1240, "weight": 25 }
     ],
     "filler_mode": "structured"
   },
   "timing": {
     "min_iat_ms": 0,
-    "max_iat_ms": 12
+    "max_iat_ms": 12,
+    "keepalive_min_ms": 4500,
+    "keepalive_max_ms": 19000,
+    "burst_gap_min_ms": 1,
+    "burst_gap_max_ms": 7,
+    "pad_overhead_pct": 22
   }
 }

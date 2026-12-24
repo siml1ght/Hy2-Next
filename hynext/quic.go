@@ -33,9 +33,8 @@ const (
 )
 
 func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
-	if keepAlive <= 0 {
-		keepAlive = 10 * time.Second
-	}
+	// Disable quic-go's fixed-period PING metronome (keepAlive == 0) so only
+	// MuxClientSession's jittered keepaliveLoop keeps the tunnel alive.
 	return &quic.Config{
 		Allow0RTT:                      false,
 		EnableDatagrams:                true,
@@ -180,7 +179,7 @@ func bufferedQUICSocket(addr string) (net.PacketConn, error) {
 // with ObfsPacketConn when obfsPSK is non-empty.
 func ListenQUICWithObfs(addr string, tlsCfg *tls.Config, obfsPSK []byte) (*QUICListener, error) {
 	obfs := len(obfsPSK) > 0
-	qCfg := defaultQUICConfig(10 * time.Second)
+	qCfg := defaultQUICConfig(0)
 	if !obfs {
 		ln, err := quic.ListenAddr(addr, tlsCfg, qCfg)
 		if err != nil {
@@ -323,7 +322,7 @@ func DialQUICWithObfsContext(parent context.Context, addr, serverName string, in
 
 	obfs := len(obfsPSK) > 0
 	tlsCfg := ClientQUICTLSConfig(serverName, insecure)
-	qCfg := defaultQUICConfig(10 * time.Second)
+	qCfg := defaultQUICConfig(0)
 	qCfg.HandshakeIdleTimeout = timeout
 
 	var conn *quic.Conn

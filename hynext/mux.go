@@ -58,6 +58,7 @@ type muxStream struct {
 	readyCh    chan bool
 	readySet   atomic.Bool
 	aborted    atomic.Bool
+	activity   atomic.Int64
 	burstSmear bool
 	sentBytes  uint64
 
@@ -68,6 +69,18 @@ type muxStream struct {
 	queued        int
 	budget        *queueBudget
 	cancelDial    context.CancelFunc
+}
+
+func (s *muxStream) touch() {
+	s.activity.Store(time.Now().UnixNano())
+}
+
+func (s *muxStream) idle() time.Duration {
+	last := s.activity.Load()
+	if last == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, last))
 }
 
 type queueBudget struct {
@@ -187,19 +200,17 @@ func (s *muxStream) receive(ac *AEADFrameConn, ft byte, data []byte) {
 
 // relay is shared by both ends. Closing recvCh drains exactly the frames
 // preceding FIN. An explicit reset interrupts even a blocked local Write.
-func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Duration) (int64, error) {
+// Returns (receivedBytes, transferDurationFromFirstRecv, err).
+func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Duration) (int64, time.Duration, error) {
 	s.mu.Lock()
 	s.local = local
 	s.mu.Unlock()
 	if s.aborted.Load() {
 		abortConn(local)
-		return 0, ErrStreamReset
+		return 0, 0, ErrStreamReset
 	}
 
-	var activity atomic.Int64
-	touch := func() { activity.Store(time.Now().UnixNano()) }
-	idle := func() time.Duration { return time.Since(time.Unix(0, activity.Load())) }
-	touch()
+	s.touch()
 	sent := make(chan struct{})
 	var sentFIN bool // read only after the sender closes sent
 	go func() {
@@ -215,7 +226,7 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 				return
 			}
 			if n > 0 {
-				touch()
+				s.touch()
 				abortedFn := func() bool { return s.aborted.Load() || s.transportGone.Load() }
 				if e := writeStreamDataSmear(ac, s.id, buf[:n], s.burstSmear, &s.sentBytes, abortedFn); e != nil {
 					if errors.Is(e, ErrStreamReset) {
@@ -227,9 +238,9 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 					s.transportClosed()
 					return
 				}
-				touch()
+				s.touch()
 			}
-			if err == nil || (isTimeoutErr(err) && idle() < timeout) {
+			if err == nil || (isTimeoutErr(err) && s.idle() < timeout) {
 				continue
 			}
 			if errors.Is(err, io.EOF) {
@@ -246,6 +257,7 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 	}()
 
 	var received int64
+	var firstRecv time.Time
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 drain:
@@ -266,7 +278,10 @@ drain:
 				}
 				break drain
 			}
-			touch()
+			if firstRecv.IsZero() && len(data) > 0 {
+				firstRecv = time.Now()
+			}
+			s.touch()
 			_ = local.SetWriteDeadline(time.Now().Add(timeout))
 			n, err := local.Write(data)
 			s.releaseBytes(len(data))
@@ -275,10 +290,10 @@ drain:
 				s.reset(ac)
 				break drain
 			}
-			touch()
+			s.touch()
 		case <-timer.C:
 			// Also bound the wait for a response after the local read half ended.
-			if idle() >= timeout {
+			if s.idle() >= timeout {
 				s.reset(ac)
 				break drain
 			}
@@ -286,17 +301,21 @@ drain:
 		}
 	}
 	<-sent
+	var transferDur time.Duration
+	if !firstRecv.IsZero() {
+		transferDur = time.Since(firstRecv)
+	}
 	if s.aborted.Load() {
 		// The transport reader may still be handling the reset. Set linger
 		// before the caller's deferred Close can send a normal TCP FIN.
 		abortConn(local)
-		return received, ErrStreamReset
+		return received, transferDur, ErrStreamReset
 	}
 	if s.transportGone.Load() && !sentFIN {
 		// The incoming FIN allowed the drain, not a successful upload.
-		return received, ErrStreamReset
+		return received, transferDur, ErrStreamReset
 	}
-	return received, nil
+	return received, transferDur, nil
 }
 
 // writeStreamData splits data according to adaptive framing and writes StreamData frames.
@@ -343,7 +362,7 @@ func writeStreamDataSmear(ac *AEADFrameConn, streamID uint32, data []byte, smear
 				targetBody = needed + extraPad
 			}
 		}
-		if err := ac.writeSingleFrame(FrameTypeStreamData, encodeStreamFrame(streamID, chunk), targetBody); err != nil {
+		if err := ac.writeSingleStreamFrame(streamID, chunk, targetBody); err != nil {
 			return err
 		}
 		if sentBytes != nil {
@@ -463,9 +482,9 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 				udpWG.Add(1)
 				go func() {
 					defer udpWG.Done()
-					s.serveUDPAssocWithDG(ctx, pipeB, s.cfg.IOTimeout, dg, streamID, dgRing)
+					s.serveUDPAssocWithDG(ctx, pipeB, s.cfg.IOTimeout, dg, streamID, dgRing, st.touch)
 				}()
-				_, _ = st.relay(ac, pipeA, s.cfg.IOTimeout)
+				_, _, _ = st.relay(ac, pipeA, s.cfg.IOTimeout)
 				_ = pipeA.Close()
 				_ = pipeB.Close()
 				udpWG.Wait()
@@ -491,7 +510,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 			if err := ac.WriteControlFrame(FrameTypeStreamOK, encodeStreamFrame(streamID, nil)); err != nil {
 				return
 			}
-			_, _ = st.relay(ac, upstream, s.cfg.IOTimeout)
+			_, _, _ = st.relay(ac, upstream, s.cfg.IOTimeout)
 		}()
 	}
 
@@ -733,12 +752,12 @@ func (m *MuxClientSession) relay(local net.Conn, target string, ioTimeout time.D
 	if onReady == nil {
 		return m.relayWithDG(local, target, ioTimeout, nil)
 	}
-	return m.relayWithDG(local, target, ioTimeout, func(_ uint32, _ *datagramMux, _ *udpRingQueue) error {
+	return m.relayWithDG(local, target, ioTimeout, func(_ uint32, _ *datagramMux, _ *udpRingQueue, _ func()) error {
 		return onReady()
 	})
 }
 
-func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout time.Duration, onReady func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue) error) (bool, error) {
+func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout time.Duration, onReady func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error) (bool, error) {
 	streamID := m.nextID.Add(1)
 	st := newMuxStream(streamID)
 	st.budget = m.budget
@@ -799,16 +818,15 @@ func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout 
 	// Invoke caller's ready hook (e.g. write SOCKS5 success reply) once the
 	// remote stream is accepted.
 	if onReady != nil {
-		if err := onReady(streamID, dg, dgRing); err != nil {
+		if err := onReady(streamID, dg, dgRing, st.touch); err != nil {
 			st.reset(m.ac)
 			return true, err
 		}
 	}
 
-	streamStart := time.Now()
-	received, err := st.relay(m.ac, local, ioTimeout)
-	if err == nil {
-		m.recordThroughput(received, time.Since(streamStart))
+	received, transferDur, err := st.relay(m.ac, local, ioTimeout)
+	if err == nil && transferDur > 0 {
+		m.recordThroughput(received, transferDur)
 	}
 	return onReady != nil, err
 }

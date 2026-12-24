@@ -64,8 +64,8 @@ func TestDatagramAEADOutOfOrderAndTamper(t *testing.T) {
 		}
 	}
 
-	// Tampered packet must fail authentication.
-	bad := append([]byte(nil), d1...)
+	// Tampered packet (unseen seq) must fail authentication.
+	bad := cli.Seal([]byte("four"))
 	bad[len(bad)-1] ^= 0xff
 	if _, err := srv.Open(bad); err != ErrAuthFailed {
 		t.Fatalf("expected ErrAuthFailed, got %v", err)

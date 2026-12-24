@@ -343,10 +343,14 @@ func TestSOCKS5Adversarial(t *testing.T) {
 	}
 	_, _ = c.Write([]byte{0x05, 0x01, 0x00})
 	var mr [2]byte
-	_, _ = io.ReadFull(c, mr[:])
+	if _, err := io.ReadFull(c, mr[:]); err != nil {
+		t.Fatalf("method reply read failed: %v", err)
+	}
 	_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50})
 	var rep [10]byte
-	_, _ = io.ReadFull(c, rep[:])
+	if _, err := io.ReadFull(c, rep[:]); err != nil {
+		t.Fatalf("bind error reply read failed: %v", err)
+	}
 	_ = c.Close()
 	if rep[1] != 0x07 {
 		t.Fatalf("expected cmd not supported (0x07), got 0x%02x", rep[1])
@@ -358,9 +362,13 @@ func TestSOCKS5Adversarial(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = c.Write([]byte{0x05, 0x01, 0x00})
-	_, _ = io.ReadFull(c, mr[:])
+	if _, err := io.ReadFull(c, mr[:]); err != nil {
+		t.Fatalf("method reply read failed: %v", err)
+	}
 	_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00})
-	_, _ = io.ReadFull(c, rep[:])
+	if _, err := io.ReadFull(c, rep[:]); err != nil {
+		t.Fatalf("port 0 error reply read failed: %v", err)
+	}
 	_ = c.Close()
 	if rep[1] == 0x00 {
 		t.Fatalf("port 0 should be rejected")

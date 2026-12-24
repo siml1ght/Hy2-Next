@@ -264,10 +264,10 @@ func buildSOCKS5BindReply(addr *net.UDPAddr) []byte {
 
 // serveUDPAssoc runs the server-side UDP relay over a HyNext stream connection.
 func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTimeout time.Duration) {
-	s.serveUDPAssocWithDG(ctx, stream, ioTimeout, nil, 0, nil)
+	s.serveUDPAssocWithDG(ctx, stream, ioTimeout, nil, 0, nil, nil)
 }
 
-func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue) {
+func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue, onActivity func()) {
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		_ = stream.Close()
@@ -285,7 +285,13 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 	defer stop()
 
 	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
+	touch := func() {
+		lastActivity.Store(time.Now().UnixNano())
+		if onActivity != nil {
+			onActivity()
+		}
+	}
+	touch()
 
 	var resolverMu sync.Mutex
 	var resolver udpResolver
@@ -301,7 +307,7 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 		}
 		_ = pc.SetWriteDeadline(time.Now().Add(ioTimeout))
 		if _, err := pc.WriteTo(data, raddr); err == nil {
-			lastActivity.Store(time.Now().UnixNano())
+			touch()
 		}
 	}
 
@@ -358,7 +364,7 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 			}
 			if dg != nil {
 				if err := dg.send(streamID, frame); err == nil {
-					lastActivity.Store(time.Now().UnixNano())
+					touch()
 					continue
 				}
 			}
@@ -366,7 +372,7 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 			if _, err := stream.Write(frame); err != nil {
 				return
 			}
-			lastActivity.Store(time.Now().UnixNano())
+			touch()
 		}
 	}()
 
@@ -398,10 +404,10 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 // runClientUDPAssoc bridges a local SOCKS5 UDP socket to a HyNext UDP-assoc stream.
 // It terminates immediately when any side closes (including the TCP control conn, RFC 1928 §6).
 func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration) {
-	runClientUDPAssocWithDG(ctx, ctrlTCP, localUDP, stream, allowedIP, ioTimeout, nil, 0, nil)
+	runClientUDPAssocWithDG(ctx, ctrlTCP, localUDP, stream, allowedIP, ioTimeout, nil, 0, nil, nil)
 }
 
-func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue) {
+func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration, dg *datagramMux, streamID uint32, dgRing *udpRingQueue, onActivity func()) {
 	assocCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer localUDP.Close()
@@ -416,7 +422,13 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 
 	var clientAddr atomic.Pointer[net.UDPAddr]
 	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
+	touch := func() {
+		lastActivity.Store(time.Now().UnixNano())
+		if onActivity != nil {
+			onActivity()
+		}
+	}
+	touch()
 
 	deliverToLocal := func(srcAddr string, payload []byte) bool {
 		ca := clientAddr.Load()
@@ -431,7 +443,7 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 		if _, err := localUDP.WriteTo(pkt, ca); err != nil {
 			return false
 		}
-		lastActivity.Store(time.Now().UnixNano())
+		touch()
 		return true
 	}
 
@@ -470,7 +482,7 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 			}
 			if dg != nil {
 				if err := dg.send(streamID, frame); err == nil {
-					lastActivity.Store(time.Now().UnixNano())
+					touch()
 					continue
 				}
 			}
@@ -478,7 +490,7 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 			if _, err := stream.Write(frame); err != nil {
 				return
 			}
-			lastActivity.Store(time.Now().UnixNano())
+			touch()
 		}
 	}()
 

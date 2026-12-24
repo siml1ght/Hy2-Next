@@ -121,6 +121,7 @@ func (q *udpRingQueue) Dropped() uint64 {
 // DatagramAEAD encrypts unreliable RFC 9221 QUIC datagrams using directional
 // AES-256-GCM keys (no ChaCha20) with an explicit 8-byte sequence header so
 // out-of-order or lost datagrams never desynchronize decryption.
+// Open enforces a 64-packet sliding anti-replay window after AEAD verification.
 type DatagramAEAD struct {
 	sendAEAD cipher.AEAD
 	sendBase [GCMNonceSize]byte
@@ -128,6 +129,10 @@ type DatagramAEAD struct {
 
 	recvAEAD cipher.AEAD
 	recvBase [GCMNonceSize]byte
+
+	replayMu     sync.Mutex
+	replayMaxSeq uint64
+	replayMask   uint64
 }
 
 // NewDatagramAEAD derives independent directional AES-256-GCM datagram keys
@@ -173,18 +178,58 @@ func (d *DatagramAEAD) Seal(plaintext []byte) []byte {
 }
 
 // Open decrypts and authenticates a datagram produced by Seal.
-// Safe for out-of-order and lossy delivery.
+// Safe for out-of-order and lossy delivery; rejects replayed or too-old seqs.
 func (d *DatagramAEAD) Open(packet []byte) ([]byte, error) {
 	if len(packet) < datagramSeqSize+GCMTagSize {
 		return nil, ErrDatagramTooShort
 	}
 	seq := binary.BigEndian.Uint64(packet[0:datagramSeqSize])
+	if seq == 0 {
+		return nil, ErrAuthFailed
+	}
+	// Pre-check replay window before AEAD Open to drop obvious replays cheaply.
+	if !d.checkReplayWindow(seq, false) {
+		return nil, ErrReplayDetected
+	}
 	nonce := makeNonce(d.recvBase, seq)
 	plain, err := d.recvAEAD.Open(nil, nonce[:], packet[datagramSeqSize:], packet[0:datagramSeqSize])
 	if err != nil {
 		return nil, ErrAuthFailed
 	}
+	// Commit seq into the sliding window only after AEAD authentication succeeds.
+	if !d.checkReplayWindow(seq, true) {
+		return nil, ErrReplayDetected
+	}
 	return plain, nil
+}
+
+func (d *DatagramAEAD) checkReplayWindow(seq uint64, commit bool) bool {
+	d.replayMu.Lock()
+	defer d.replayMu.Unlock()
+	if seq > d.replayMaxSeq {
+		if commit {
+			shift := seq - d.replayMaxSeq
+			if shift >= 64 {
+				d.replayMask = 1
+			} else {
+				d.replayMask = (d.replayMask << shift) | 1
+			}
+			d.replayMaxSeq = seq
+		}
+		return true
+	}
+	diff := d.replayMaxSeq - seq
+	if diff >= 64 {
+		return false
+	}
+	bit := uint64(1) << diff
+	if d.replayMask&bit != 0 {
+		return false
+	}
+	if commit {
+		d.replayMask |= bit
+	}
+	return true
 }
 
 // datagramMux multiplexes unreliable RFC 9221 QUIC DATAGRAM frames across

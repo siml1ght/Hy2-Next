@@ -45,7 +45,7 @@ type AdaptiveHumanCC struct {
 	hasRecoveryEpoch  bool
 	ackedBytes        uint64
 	lostBytes         uint64
-	windowStart       time.Time
+	windowStart       monotime.Time
 	waveStep          int
 	slowStart         bool
 	inRecovery        bool
@@ -72,6 +72,7 @@ func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 	initialRateBps = min(maxRateBps, max(minRate, initialRateBps))
 	ds := defaultMaxDatagramSize
 	minCwnd := ds * minAdaptiveCwndPackets
+	nowMono := monotime.Now()
 	return &AdaptiveHumanCC{
 		maxDatagramSize: ds,
 		cwnd:            ds * 96,
@@ -80,10 +81,10 @@ func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 		targetRateBps:   initialRateBps,
 		minRateBps:      minRate,
 		maxRateBps:      maxRateBps,
-		windowStart:     time.Now(),
+		windowStart:     nowMono,
 		slowStart:       true,
 		budgetBytes:     float64(ds * pacerMaxBurstPackets),
-		lastRefill:      monotime.Now(),
+		lastRefill:      nowMono,
 		jitterMult:      1.0,
 		rng:             rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -148,7 +149,7 @@ func (c *AdaptiveHumanCC) OnAck(bytes int, rtt time.Duration) {
 			c.inRecovery = false
 		}
 	}
-	c.recomputeRateLocked(rtt)
+	c.recomputeRateLocked(rtt, monotime.Now())
 }
 
 func (c *AdaptiveHumanCC) OnLoss(bytes int) {
@@ -178,11 +179,13 @@ func (c *AdaptiveHumanCC) PacingDelay(packetSize int) time.Duration {
 	return time.Duration(float64(packetSize) / c.effectiveRateLocked() * float64(time.Second))
 }
 
-func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration) {
+func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Time) {
 	if c.inRecovery {
 		return
 	}
-	now := time.Now()
+	if now.IsZero() {
+		now = monotime.Now()
+	}
 	elapsed := now.Sub(c.windowStart)
 	minWindow := 250 * time.Millisecond
 	if c.slowStart {
@@ -318,7 +321,7 @@ func (c *AdaptiveHumanCC) OnPacketAcked(number congestion.PacketNumber, ackedByt
 	if c.rttProvider != nil {
 		rtt = c.rttProvider.SmoothedRTT()
 	}
-	c.recomputeRateLocked(rtt)
+	c.recomputeRateLocked(rtt, monotime.Now())
 }
 
 func (c *AdaptiveHumanCC) OnCongestionEvent(number congestion.PacketNumber, lostBytes congestion.ByteCount, priorInFlight congestion.ByteCount) {

@@ -143,20 +143,26 @@ func main() {
 		srv.SetQUICProbeCounter(qLn.DroppedProbes)
 	}
 
+	stopStats := make(chan struct{})
 	if *statsInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(*statsInterval)
 			defer ticker.Stop()
 			var prev hynext.StatsSnapshot
-			for range ticker.C {
-				cur := srv.Stats()
-				if cur == prev {
-					continue
+			for {
+				select {
+				case <-stopStats:
+					return
+				case <-ticker.C:
+					cur := srv.Stats()
+					if cur == prev {
+						continue
+					}
+					prev = cur
+					log.Printf("hynext-server: stats accepted=%d active=%d tcp=%d quic=%d auth_ok=%d auth_decoy=%d streams=%d udp=%d dropped_probes=%d",
+						cur.AcceptedConns, cur.ActiveConns, cur.TCPConns, cur.QUICConns,
+						cur.AuthOK, cur.AuthDecoy, cur.StreamsOpened, cur.UDPAssocs, cur.DroppedUDPProbes)
 				}
-				prev = cur
-				log.Printf("hynext-server: stats accepted=%d active=%d tcp=%d quic=%d auth_ok=%d auth_decoy=%d streams=%d udp=%d dropped_probes=%d",
-					cur.AcceptedConns, cur.ActiveConns, cur.TCPConns, cur.QUICConns,
-					cur.AuthOK, cur.AuthDecoy, cur.StreamsOpened, cur.UDPAssocs, cur.DroppedUDPProbes)
 			}
 		}()
 	}
@@ -165,6 +171,7 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		close(stopStats)
 		log.Println("hynext-server: shutting down")
 		_ = ln.Close()
 		if qLn != nil {
