@@ -104,6 +104,9 @@ func (s *Server) HandleConn(conn net.Conn) {
 
 // defaultDecoyHandler answers with a minimal, neutral HTTP 200 OK without any
 // Server header or proxy/auth leak (never 401/407/502).
+// DefaultDecoyHandler responds to plain HTTP probes with a benign 200 OK page.
+func DefaultDecoyHandler(conn net.Conn) { defaultDecoyHandler(conn) }
+
 func defaultDecoyHandler(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	var sink [1024]byte

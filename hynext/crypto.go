@@ -663,6 +663,24 @@ func (c *AEADFrameConn) readActiveFrame() (byte, []byte, int, error) {
 	}
 }
 
+// readFrameWithTimeout reads a single frame using a temporary read deadline
+// (e.g. HandshakeTimeout for Hello/ConnectOK) without mutating c.timeout.
+func (c *AEADFrameConn) readFrameWithTimeout(d time.Duration) (byte, []byte, int, error) {
+	if d <= 0 {
+		return c.ReadFrame()
+	}
+	c.readMu.Lock()
+	prev := c.timeout
+	c.timeout = d
+	c.readMu.Unlock()
+	defer func() {
+		c.readMu.Lock()
+		c.timeout = prev
+		c.readMu.Unlock()
+	}()
+	return c.ReadFrame()
+}
+
 // ReadFrame reads, decrypts, and authenticates a single AES-256-GCM frame.
 func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 	c.readMu.Lock()

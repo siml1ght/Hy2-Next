@@ -111,7 +111,7 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 		_ = remote.Close()
 		return nil, err
 	}
-	ft, _, _, err := ac.ReadFrame()
+	ft, _, _, err := ac.readFrameWithTimeout(o.client.cfg.HandshakeTimeout)
 	if err != nil || ft != FrameTypeConnectOK {
 		_ = remote.Close()
 		if err != nil {

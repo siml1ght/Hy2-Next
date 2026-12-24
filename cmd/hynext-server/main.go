@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/tls"
 	"errors"
 	"flag"
 	"log"
@@ -21,6 +20,7 @@ func main() {
 	quicListen := flag.String("quic-listen", "", "Optional UDP address for QUIC (defaults to -listen when -quic=true)")
 	enableQUIC := flag.Bool("quic", true, "Also listen on UDP/QUIC (second transport)")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
+	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Shared PSK for QUIC UDP obfs (required for multi-user -users-file when -quic-obfs=true)")
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match client)")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
@@ -124,7 +124,7 @@ func main() {
 			_ = rawLn.Close()
 			log.Fatalf("hynext-server: TLS config: %v", err)
 		}
-		ln = tls.NewListener(rawLn, tlsCfg)
+		ln = newPeekTLSListener(rawLn, tlsCfg, *hsTimeout, decoyFn)
 	}
 
 	var qLn *hynext.QUICListener
@@ -140,7 +140,18 @@ func main() {
 		}
 		var obfsPSK []byte
 		if *quicObfs {
-			obfsPSK = []byte(psk)
+			rawObfsPSK := *quicObfsPSKFlag
+			if rawObfsPSK == "" {
+				rawObfsPSK = os.Getenv("HYNEXT_QUIC_OBFS_PSK")
+			}
+			if rawObfsPSK == "" {
+				if users != nil {
+					_ = ln.Close()
+					log.Fatal("hynext-server: -quic-obfs-psk (or HYNEXT_QUIC_OBFS_PSK) is required with -users-file when -quic=true and -quic-obfs=true (refusing silent plain QUIC)")
+				}
+				rawObfsPSK = psk
+			}
+			obfsPSK = []byte(rawObfsPSK)
 		}
 		qLn, err = hynext.ListenQUICWithObfs(qAddr, qTLSCfg, obfsPSK)
 		if err != nil {

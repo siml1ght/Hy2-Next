@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -75,6 +76,62 @@ func TestRetiredMuxSessionClosesAfterGracePeriod(t *testing.T) {
 	case <-ms.doneCh:
 	case <-time.After(time.Second):
 		t.Fatal("expected retired session to close after grace period")
+	}
+}
+
+func TestDefaultRetireDoesNotKillActiveStream(t *testing.T) {
+	if defaultRetireGrace != 0 {
+		t.Fatalf("expected defaultRetireGrace=0, got %v", defaultRetireGrace)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("retire-keep-alive-psk"), cn, sn)
+	ac, err := NewAEADFrameConn(c1, DefaultMimicProfile(), keys, false, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := prepareMuxClientSession(ac)
+	ms.streams[1] = newMuxStream(1)
+	ms.retire()
+	time.Sleep(50 * time.Millisecond)
+	if ms.isClosed() {
+		t.Fatal("default retire() must not kill session while active streams exist")
+	}
+	ms.close()
+}
+
+func TestParseShareURIDoesNotLeakPSK(t *testing.T) {
+	const secret = "SUPER_SECRET_PSK_12345"
+	_, err := ParseShareURI("hynext://" + secret + "@host:badport\x00")
+	if err == nil {
+		t.Fatal("expected parse error for malformed URI")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaked PSK: %v", err)
+	}
+}
+
+func TestReadFrameWithTimeoutExpiresQuickly(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("timeout-psk"), cn, sn)
+	ac, err := NewAEADFrameConn(c1, DefaultMimicProfile(), keys, false, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, _, _, err = ac.readFrameWithTimeout(60 * time.Millisecond)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected fast negotiation timeout, took %v", elapsed)
 	}
 }
 

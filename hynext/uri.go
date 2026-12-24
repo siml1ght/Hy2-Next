@@ -35,7 +35,8 @@ type ClientProfile struct {
 func ParseShareURI(raw string) (*ClientProfile, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return nil, fmt.Errorf("hynext: parse URI: %w", err)
+		// Never echo the raw URI in the error: it contains the PSK.
+		return nil, errors.New("hynext: invalid share URI syntax")
 	}
 	if !strings.EqualFold(u.Scheme, URIScheme) {
 		return nil, fmt.Errorf("hynext: unsupported URI scheme %q (want %q)", u.Scheme, URIScheme)

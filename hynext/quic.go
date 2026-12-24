@@ -41,7 +41,7 @@ func defaultQUICConfig(keepAlive time.Duration) *quic.Config {
 		Allow0RTT:                      false,
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
-		MaxIdleTimeout:                 60 * time.Second,
+		MaxIdleTimeout:                 10 * time.Minute,
 		KeepAlivePeriod:                keepAlive,
 		MaxIncomingStreams:             defaultQUICMaxStreamsPerConn,
 		InitialStreamReceiveWindow:     quicInitStreamRecvWin,

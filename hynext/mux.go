@@ -24,11 +24,10 @@ const (
 	slowBulkMinBytes int64 = 512 * 1024
 	slowBulkMinBps   int64 = 250 * 1024
 
-	// Cap lifetime of retired (churned/unhealthy) tunnels at the default idle
-	// window (10m) so live long-lived streams (WebSocket, Discord, RDP/Jump,
-	// SSE) are never severed mid-session after 60s. Empty retired sessions
-	// still close immediately.
-	defaultRetireGrace = 10 * time.Minute
+	// Do not forcibly kill retired (churned/unhealthy) tunnels that still carry
+	// live streams (WebSocket, Discord, RDP/Jump, SSE). They already close as
+	// soon as the last active stream finishes (or immediately if empty).
+	defaultRetireGrace time.Duration = 0
 )
 
 func abortConn(c net.Conn) {
@@ -63,8 +62,9 @@ type muxStream struct {
 	recvCh     chan []byte
 	readyCh    chan bool
 	readySet   atomic.Bool
-	aborted    atomic.Bool
-	activity   atomic.Int64
+	aborted     atomic.Bool
+	idleExpired atomic.Bool
+	activity    atomic.Int64
 	burstSmear bool
 	sentBytes  uint64
 
@@ -246,7 +246,7 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 				}
 				s.touch()
 			}
-			if err == nil || (isTimeoutErr(err) && s.idle() < timeout) {
+			if err == nil || (isTimeoutErr(err) && !s.idleExpired.Load() && s.idle() < timeout) {
 				continue
 			}
 			if errors.Is(err, io.EOF) {
@@ -255,6 +255,9 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 				} else {
 					sentFIN = true
 				}
+			} else if s.idleExpired.Load() {
+				// Graceful idle expiry already sent StreamClose; exit without RST.
+				sentFIN = true
 			} else {
 				s.reset(ac)
 			}
@@ -302,8 +305,8 @@ drain:
 			// Send a graceful FIN (StreamClose) rather than hard RST so clients
 			// like NekoBox do not log "forcibly closed" on ordinary idle tabs.
 			if s.idle() >= timeout {
+				s.idleExpired.Store(true)
 				_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
-				s.finish()
 				_ = local.SetReadDeadline(time.Now())
 				if tc, ok := local.(interface{ CloseWrite() error }); ok {
 					_ = tc.CloseWrite()
@@ -1047,7 +1050,7 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 			_ = remote.Close()
 			return nil, err
 		}
-		ft, payload, _, err := ac.ReadFrame()
+		ft, payload, _, err := ac.readFrameWithTimeout(c.cfg.HandshakeTimeout)
 		if err != nil || ft != FrameTypeHello {
 			_ = remote.Close()
 			return nil, ErrHandshakeFailed

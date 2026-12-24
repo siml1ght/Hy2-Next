@@ -261,7 +261,13 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		} else {
 			s.cfg.DecoyHandler(nextConn)
 		}
+		if nextConn != nil && nextConn != conn {
+			_ = nextConn.Close()
+		}
 		return
+	}
+	if nextConn != nil && nextConn != conn {
+		defer nextConn.Close()
 	}
 	s.stats.authOK.Add(1)
 
@@ -270,7 +276,7 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		return
 	}
 	attachHopper(ac, s.cfg.HopProfiles, s.cfg.HopDuration, s.cfg.HopBytes)
-	ft, payload, _, err := ac.ReadFrame()
+	ft, payload, _, err := ac.readFrameWithTimeout(s.cfg.HandshakeTimeout)
 	if err != nil {
 		return
 	}
@@ -639,7 +645,7 @@ func (c *SOCKS5Client) HandleConn(local net.Conn) {
 		_, _ = local.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	ft, _, _, err := ac.ReadFrame()
+	ft, _, _, err := ac.readFrameWithTimeout(c.cfg.HandshakeTimeout)
 	if err != nil || ft != FrameTypeConnectOK {
 		log.Printf("hynext-client: CONNECT %s rejected/failed: ft=0x%02x err=%v", target, ft, err)
 		_, _ = local.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -759,7 +765,7 @@ func (c *SOCKS5Client) handleUDPAssociate(local net.Conn, requestedAddr string) 
 					ac.SetAdaptive(true)
 					if werr := ac.WriteControlFrame(FrameTypeConnect, []byte(udpAssocTarget)); werr != nil {
 						relayErr = werr
-					} else if ft, _, _, rerr := ac.ReadFrame(); rerr != nil || ft != FrameTypeConnectOK {
+					} else if ft, _, _, rerr := ac.readFrameWithTimeout(c.cfg.HandshakeTimeout); rerr != nil || ft != FrameTypeConnectOK {
 						relayErr = errors.New("hynext: UDP ASSOCIATE rejected")
 					} else {
 						pipeA, pipeB = net.Pipe()

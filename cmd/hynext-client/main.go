@@ -21,6 +21,7 @@ func main() {
 	serverAddr := flag.String("server", "", "Remote hynext-server address (host:port)")
 	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
+	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Optional shared PSK for QUIC UDP obfs (defaults to PSK)")
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match server)")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
@@ -102,7 +103,14 @@ func main() {
 	}
 	var obfsPSK []byte
 	if *quicObfs {
-		obfsPSK = []byte(psk)
+		rawObfsPSK := *quicObfsPSKFlag
+		if rawObfsPSK == "" {
+			rawObfsPSK = os.Getenv("HYNEXT_QUIC_OBFS_PSK")
+		}
+		if rawObfsPSK == "" {
+			rawObfsPSK = psk
+		}
+		obfsPSK = []byte(rawObfsPSK)
 	}
 	var portRange hynext.PortRange
 	hasPortRange := false
