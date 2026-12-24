@@ -235,3 +235,142 @@ func TestClientHelloFlagNegotiation(t *testing.T) {
 		t.Fatalf("expected caps %x, got %x", DefaultCaps, sess.negotiatedCaps)
 	}
 }
+
+func TestAutoRekeyByBytesThreshold(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("auto-rekey-psk"), cn, sn)
+	prof := DefaultMimicProfile()
+	tx, err := NewAEADFrameConn(c1, prof, keys, false, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.rekeyBytes = 1024
+	rx, err := NewAEADFrameConn(c2, prof, keys, true, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := bytes.Repeat([]byte("R"), 4096)
+	done := make(chan []byte, 1)
+	go func() {
+		var got []byte
+		for {
+			ft, p, _, err := rx.ReadFrame()
+			if err != nil || ft == FrameTypeClose {
+				break
+			}
+			if ft == FrameTypeRekey {
+				continue
+			}
+			got = append(got, p...)
+		}
+		done <- got
+	}()
+
+	if _, err := tx.WriteData(payload); err != nil {
+		t.Fatalf("WriteData: %v", err)
+	}
+	if err := tx.WriteClose(); err != nil {
+		t.Fatalf("WriteClose: %v", err)
+	}
+	got := <-done
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch: got %d want %d", len(got), len(payload))
+	}
+	if tx.SendEpoch() < 2 || rx.RecvEpoch() != tx.SendEpoch() {
+		t.Fatalf("expected auto-rekey >= 2 and matching epochs, got tx=%d rx=%d", tx.SendEpoch(), rx.RecvEpoch())
+	}
+}
+
+func TestHelloTLSExporterBindingEndToEnd(t *testing.T) {
+	psk := []byte("tls-bind-e2e-psk-12345")
+	srvTLS, err := ServerTLSConfig("", "", "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		c, err := echoLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 64)
+		n, _ := c.Read(buf)
+		_, _ = c.Write(append([]byte("TLSBIND:"), buf[:n]...))
+	}()
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(rawLn, srvTLS)
+	defer tlsLn.Close()
+	srv, err := NewProxyServer(ProxyServerConfig{
+		PSK:              psk,
+		HandshakeTimeout: 2 * time.Second,
+		IOTimeout:        2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(tlsLn) }()
+
+	cli, err := NewSOCKS5Client(SOCKS5ClientConfig{
+		ServerAddr:       rawLn.Addr().String(),
+		PSK:              psk,
+		HandshakeTimeout: 2 * time.Second,
+		IOTimeout:        2 * time.Second,
+		Mux:              true,
+		PoolSize:         1,
+		SendHello:        true,
+		DialRemote: func(addr string, timeout time.Duration) (net.Conn, error) {
+			return DialTLS13(addr, ClientTLSConfig("example.com", true), timeout)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cliLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliLn.Close()
+	go func() { _ = cli.Serve(cliLn) }()
+
+	// Quick SOCKS5 CONNECT through the TLS-bound Hello Mux session.
+	sc, err := net.DialTimeout("tcp", cliLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	_ = sc.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = sc.Write([]byte{0x05, 0x01, 0x00})
+	var auth [2]byte
+	if _, err := sc.Read(auth[:]); err != nil {
+		t.Fatal(err)
+	}
+	addr := echoLn.Addr().(*net.TCPAddr)
+	req := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, byte(addr.Port >> 8), byte(addr.Port)}
+	_, _ = sc.Write(req)
+	var rep [10]byte
+	if _, err := sc.Read(rep[:]); err != nil || rep[1] != 0x00 {
+		t.Fatalf("socks5 connect failed: rep=%x err=%v", rep, err)
+	}
+	_, _ = sc.Write([]byte("OK!"))
+	resp := make([]byte, 32)
+	n, err := sc.Read(resp)
+	if err != nil || string(resp[:n]) != "TLSBIND:OK!" {
+		t.Fatalf("expected TLSBIND:OK!, got %q err=%v", string(resp[:n]), err)
+	}
+}

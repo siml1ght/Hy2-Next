@@ -87,10 +87,10 @@ func BindSessionKeys(keys *SessionKeys, binding []byte) *SessionKeys {
 		return out
 	}
 	return &SessionKeys{
-		C2SKey:       mix(keys.C2SKey, "hynext-tlsbind-c2s-key"),
-		S2CKey:       mix(keys.S2CKey, "hynext-tlsbind-s2c-key"),
-		C2SNonceBase: mixNonce(keys.C2SNonceBase, "hynext-tlsbind-c2s-nonce"),
-		S2CNonceBase: mixNonce(keys.S2CNonceBase, "hynext-tlsbind-s2c-nonce"),
+		C2SKey:       mix(keys.C2SKey, "hynext-tlsbind-key"),
+		S2CKey:       mix(keys.S2CKey, "hynext-tlsbind-key"),
+		C2SNonceBase: mixNonce(keys.C2SNonceBase, "hynext-tlsbind-nonce"),
+		S2CNonceBase: mixNonce(keys.S2CNonceBase, "hynext-tlsbind-nonce"),
 	}
 }
 

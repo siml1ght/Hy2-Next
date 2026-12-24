@@ -300,10 +300,30 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 		}
 	}()
 
-	// inbound UDP -> stream
+	// inbound UDP -> drop-oldest ring -> stream (never stalls UDP ReadFrom)
+	inRing := newUDPRingQueue(defaultUDPRingCap)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		defer inRing.Close()
+		for {
+			frame, ok := inRing.Pop(assocCtx)
+			if !ok {
+				return
+			}
+			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := stream.Write(frame); err != nil {
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		defer inRing.Close()
 		buf := make([]byte, udpReadBufSize)
 		for {
 			_ = pc.SetReadDeadline(time.Now().Add(ioTimeout))
@@ -318,11 +338,7 @@ func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTime
 			if err != nil {
 				continue
 			}
-			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := stream.Write(frame); err != nil {
-				return
-			}
-			lastActivity.Store(time.Now().UnixNano())
+			inRing.Push(frame)
 		}
 	}()
 
@@ -369,10 +385,30 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 		}
 	}()
 
-	// local UDP -> stream
+	// local UDP -> drop-oldest ring -> stream (never stalls local UDP ReadFrom)
+	outRing := newUDPRingQueue(defaultUDPRingCap)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		defer outRing.Close()
+		for {
+			frame, ok := outRing.Pop(assocCtx)
+			if !ok {
+				return
+			}
+			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := stream.Write(frame); err != nil {
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		defer outRing.Close()
 		buf := make([]byte, udpReadBufSize)
 		for {
 			_ = localUDP.SetReadDeadline(time.Now().Add(ioTimeout))
@@ -399,11 +435,7 @@ func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.Packe
 			if err != nil {
 				continue
 			}
-			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := stream.Write(frame); err != nil {
-				return
-			}
-			lastActivity.Store(time.Now().UnixNano())
+			outRing.Push(frame)
 		}
 	}()
 

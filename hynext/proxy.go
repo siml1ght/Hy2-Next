@@ -258,8 +258,16 @@ func (s *ProxyServer) handleConnWithDecoy(ctx context.Context, conn net.Conn, fa
 		if ver > ProtocolVersion {
 			ver = ProtocolVersion
 		}
-		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ver, caps&DefaultCaps)); err != nil {
+		negCaps := caps & DefaultCaps
+		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ver, negCaps)); err != nil {
 			return
+		}
+		if negCaps&CapTLSBind != 0 {
+			if binding, berr := ExportTLSChannelBinding(nextConn); berr == nil && len(binding) > 0 {
+				if err := ac.ApplyTLSBinding(binding); err != nil {
+					return
+				}
+			}
 		}
 		ft, payload, _, err = ac.ReadFrame()
 		if err != nil {

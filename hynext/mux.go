@@ -944,6 +944,14 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 			return nil, herr
 		}
 		negVer, negCaps = v, caps
+		if negCaps&CapTLSBind != 0 {
+			if binding, berr := ExportTLSChannelBinding(remote); berr == nil && len(binding) > 0 {
+				if err := ac.ApplyTLSBinding(binding); err != nil {
+					_ = remote.Close()
+					return nil, err
+				}
+			}
+		}
 	}
 	sess := prepareMuxClientSession(ac)
 	sess.burstSmear = c.cfg.BurstSmear

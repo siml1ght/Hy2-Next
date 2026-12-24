@@ -335,23 +335,20 @@ func (c *AEADFrameConn) RecvEpoch() uint32 {
 // ForceRekey immediately rotates the outgoing AES-256-GCM key by sending an
 // encrypted FrameTypeRekey under the current key and switching send state.
 func (c *AEADFrameConn) ForceRekey() error {
-	var epBuf [4]byte
-	c.writeMu.Lock()
-	nextEpoch := c.sendEpoch + 1
-	binary.BigEndian.PutUint32(epBuf[:], nextEpoch)
-	c.writeMu.Unlock()
-
-	if err := c.WriteControlFrame(FrameTypeRekey, epBuf[:]); err != nil {
-		return err
-	}
-	return c.rotateSendKeyLocked(nextEpoch)
-}
-
-func (c *AEADFrameConn) rotateSendKeyLocked(nextEpoch uint32) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if nextEpoch <= c.sendEpoch {
-		return nil
+	return c.forceRekeyLocked()
+}
+
+func (c *AEADFrameConn) forceRekeyLocked() error {
+	if c.writeFailed {
+		return ErrStreamClosed
+	}
+	var epBuf [4]byte
+	nextEpoch := c.sendEpoch + 1
+	binary.BigEndian.PutUint32(epBuf[:], nextEpoch)
+	if err := c.writeSingleFrameLocked(FrameTypeRekey, epBuf[:], FrameHeaderSize+4); err != nil {
+		return err
 	}
 	nextKey, nextBase := deriveNextEpoch(c.sendKey, nextEpoch)
 	nextAEAD, err := newAES256GCM(nextKey)
@@ -365,6 +362,45 @@ func (c *AEADFrameConn) rotateSendKeyLocked(nextEpoch uint32) error {
 	c.sendSeq = 0
 	c.epochBytes = 0
 	return nil
+}
+
+// ApplyTLSBinding mixes RFC 8446 §7.5 TLS channel binding material into both
+// directional AES-256-GCM keys and resets sequence counters to 0.
+func (c *AEADFrameConn) ApplyTLSBinding(binding []byte) error {
+	if len(binding) == 0 {
+		return nil
+	}
+	c.writeMu.Lock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	defer c.writeMu.Unlock()
+
+	cur := &SessionKeys{
+		C2SKey:       c.sendKey,
+		S2CKey:       c.recvKey,
+		C2SNonceBase: c.sendNonceBase,
+		S2CNonceBase: c.recvNonceBase,
+	}
+	bound := BindSessionKeys(cur, binding)
+	// BindSessionKeys mixes C2SKey with c2s label and S2CKey with s2c label;
+	// keep direction symmetric by mixing send/recv with identical per-key binding.
+	sendAEAD, err := newAES256GCM(bound.C2SKey)
+	if err != nil {
+		return err
+	}
+	recvAEAD, err := newAES256GCM(bound.S2CKey)
+	if err != nil {
+		return err
+	}
+	c.sendAEAD, c.sendKey, c.sendNonceBase, c.sendSeq = sendAEAD, bound.C2SKey, bound.C2SNonceBase, 0
+	c.recvAEAD, c.recvKey, c.recvNonceBase, c.recvSeq = recvAEAD, bound.S2CKey, bound.S2CNonceBase, 0
+	c.epochBytes = 0
+	return nil
+}
+
+// RawConn returns the underlying net.Conn (used for TLS Exporter binding).
+func (c *AEADFrameConn) RawConn() net.Conn {
+	return c.conn
 }
 
 func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
@@ -385,6 +421,18 @@ func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
 }
 
 func (c *AEADFrameConn) writeSingleFrame(frameType byte, payload []byte, targetBody int) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.writeSingleFrameLocked(frameType, payload, targetBody); err != nil {
+		return err
+	}
+	if frameType != FrameTypeRekey && c.rekeyBytes > 0 && c.epochBytes >= c.rekeyBytes {
+		return c.forceRekeyLocked()
+	}
+	return nil
+}
+
+func (c *AEADFrameConn) writeSingleFrameLocked(frameType byte, payload []byte, targetBody int) error {
 	padLen := targetBody - FrameHeaderSize - len(payload)
 	if padLen < 0 {
 		return fmt.Errorf("%w: payload %d exceeds body %d", ErrInvalidFrame, len(payload), targetBody)
@@ -393,9 +441,6 @@ func (c *AEADFrameConn) writeSingleFrame(frameType byte, payload []byte, targetB
 	if cipherLen > math.MaxUint16 {
 		return fmt.Errorf("%w: encrypted frame length %d exceeds uint16", ErrInvalidFrame, cipherLen)
 	}
-
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 
 	if c.writeFailed {
 		return ErrStreamClosed
