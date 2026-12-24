@@ -251,11 +251,11 @@ func (c *AEADFrameConn) pickWriteSizing(remainingLen int) (int, int) {
 		if hasHopper && prof != nil {
 			switch prof.Mode {
 			case "http3-cdn":
-				bulkTarget = cryptoRandInt(9200, 12400)
+				bulkTarget = cryptoRandInt(12000, 15200)
 			case "webrtc-media", "webrtc":
-				bulkTarget = cryptoRandInt(5800, 8600)
+				bulkTarget = cryptoRandInt(9800, 13000)
 			default:
-				bulkTarget = cryptoRandInt(13800, AdaptiveBulkFrameSize)
+				bulkTarget = cryptoRandInt(14200, AdaptiveBulkFrameSize)
 			}
 			if maxP := bulkTarget - FrameHeaderSize - 64; maxP >= 4096 && maxP < bulkMax {
 				bulkMax = maxP
@@ -585,7 +585,17 @@ func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 		return 0, nil, 0, fmt.Errorf("%w: encrypted length %d", ErrInvalidFrame, cipherLen)
 	}
 
-	ciphertext := make([]byte, cipherLen)
+	cipherPtr := aeadBufPool.Get().(*[]byte)
+	ciphertext := *cipherPtr
+	if cap(ciphertext) < cipherLen {
+		ciphertext = make([]byte, cipherLen)
+	} else {
+		ciphertext = ciphertext[:cipherLen]
+	}
+	defer func() {
+		*cipherPtr = ciphertext
+		aeadBufPool.Put(cipherPtr)
+	}()
 	if err := readPart(ciphertext, false); err != nil {
 		return 0, nil, 0, err
 	}
@@ -596,7 +606,7 @@ func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 	binary.BigEndian.PutUint64(aad[2:10], seq)
 
 	nonce := makeNonce(c.recvNonceBase, seq)
-	plain, err := c.recvAEAD.Open(nil, nonce[:], ciphertext, aad[:])
+	plain, err := c.recvAEAD.Open(ciphertext[:0], nonce[:], ciphertext, aad[:])
 	if err != nil {
 		return 0, nil, 0, ErrAuthFailed
 	}

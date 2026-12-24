@@ -194,15 +194,15 @@ func TestBulkShapeRotationVariesByProfile(t *testing.T) {
 	ac.writeMu.Unlock()
 
 	targetH3, _ := ac.pickWriteSizing(64 * 1024)
-	if targetH3 < 9200 || targetH3 > 12400 {
-		t.Fatalf("expected http3-cdn bulk target in [9200,12400], got %d", targetH3)
+	if targetH3 < 12000 || targetH3 > 15200 {
+		t.Fatalf("expected http3-cdn bulk target in [12000,15200], got %d", targetH3)
 	}
 
 	ac.writeMu.Lock()
 	ac.profile = rtc
 	ac.writeMu.Unlock()
 	targetRTC, _ := ac.pickWriteSizing(64 * 1024)
-	if targetRTC < 5800 || targetRTC > 8600 {
-		t.Fatalf("expected webrtc bulk target in [5800,8600], got %d", targetRTC)
+	if targetRTC < 9800 || targetRTC > 13000 {
+		t.Fatalf("expected webrtc bulk target in [9800,13000], got %d", targetRTC)
 	}
 }
