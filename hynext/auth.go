@@ -114,6 +114,24 @@ func (s *UserStore) Match(ts int64, nonce [NonceSize]byte, maskedPadLen [2]byte,
 	return matchedID, matchedPSK, matchedPad, found
 }
 
+// ReplaceFromFile atomically reloads all users from a JSON file without
+// disconnecting active sessions.
+func (s *UserStore) ReplaceFromFile(path string, defaultPSK []byte) error {
+	loaded, err := LoadUsersFile(path)
+	if err != nil {
+		return err
+	}
+	if len(defaultPSK) > 0 {
+		if err := loaded.Set("default", defaultPSK); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.users = loaded.users
+	s.mu.Unlock()
+	return nil
+}
+
 // LoadUsersFile loads a JSON map of {"userID": "psk", ...} into a UserStore.
 func LoadUsersFile(path string) (*UserStore, error) {
 	data, err := os.ReadFile(path)

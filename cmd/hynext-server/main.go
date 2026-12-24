@@ -20,7 +20,9 @@ func main() {
 	listenAddr := flag.String("listen", ":19443", "TCP address to listen on")
 	quicListen := flag.String("quic-listen", "", "Optional UDP address for QUIC (defaults to -listen when -quic=true)")
 	enableQUIC := flag.Bool("quic", true, "Also listen on UDP/QUIC (second transport)")
-	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with PSK-derived salted scramble")
+	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
+	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match client)")
+	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	usersFile := flag.String("users-file", "", "Optional JSON file mapping userID -> PSK for multi-user auth")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
@@ -38,6 +40,11 @@ func main() {
 	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "Upstream dial timeout")
 	statsInterval := flag.Duration("stats-interval", 60*time.Second, "Periodic server stats log interval (0 disables)")
 	flag.Parse()
+
+	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(*quicObfsMode)); err != nil {
+		log.Fatalf("hynext-server: %v", err)
+	}
+	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
 
 	var users *hynext.UserStore
 	if *usersFile != "" {
@@ -141,6 +148,10 @@ func main() {
 			log.Fatalf("hynext-server: listen QUIC %s: %v", qAddr, err)
 		}
 		srv.SetQUICProbeCounter(qLn.DroppedProbes)
+	}
+
+	if users != nil && *usersFile != "" {
+		startReloadWatcher(*usersFile, []byte(psk), users)
 	}
 
 	stopStats := make(chan struct{})

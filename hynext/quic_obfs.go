@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -21,7 +22,39 @@ const (
 	obfsMaxRandomPad   = 64
 	obfsMaxPacketBytes = 1420 // stay below 1500B Ethernet MTU to avoid fragmentation
 	obfsDefaultBufSize = 4096
+
+	stunPrefixSize = 8 // type(2) + length(2) + RFC 5389 magic cookie(4)
 )
+
+// ObfsMode selects the outer UDP wire framing used by ObfsPacketConn v2.
+type ObfsMode string
+
+const (
+	// ObfsModeRaw sends pure AES-256-CTR ciphertext with 16B IV (default, v0.15+ compat).
+	ObfsModeRaw ObfsMode = "raw"
+	// ObfsModeSTUN prepends an 8-byte RFC 5389 STUN-like prefix before the IV
+	// so byte 0..7 resembles WebRTC/STUN traffic instead of white noise.
+	ObfsModeSTUN ObfsMode = "stun"
+)
+
+var stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
+
+var defaultObfsSTUN atomic.Bool
+
+// SetDefaultObfsMode configures the default outer UDP mode used by newly
+// constructed ObfsPacketConn instances ("raw" or "stun"). Race-free.
+func SetDefaultObfsMode(mode ObfsMode) error {
+	switch mode {
+	case "", ObfsModeRaw:
+		defaultObfsSTUN.Store(false)
+		return nil
+	case ObfsModeSTUN:
+		defaultObfsSTUN.Store(true)
+		return nil
+	default:
+		return fmt.Errorf("hynext: unsupported obfs mode %q (use raw or stun)", mode)
+	}
+}
 
 var obfsBufPool = sync.Pool{
 	New: func() any {
@@ -39,6 +72,7 @@ var obfsBufPool = sync.Pool{
 type ObfsPacketConn struct {
 	net.PacketConn
 	block         cipher.Block
+	stunMode      atomic.Bool
 	quicFilter    atomic.Bool
 	droppedProbes atomic.Uint64
 
@@ -140,10 +174,19 @@ func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
 	if err != nil {
 		panic(err)
 	}
-	return &ObfsPacketConn{
+	o := &ObfsPacketConn{
 		PacketConn: inner,
 		block:      block,
 	}
+	if defaultObfsSTUN.Load() {
+		o.stunMode.Store(true)
+	}
+	return o
+}
+
+// SetMode selects ObfsModeRaw (default) or ObfsModeSTUN (8B STUN-like prefix).
+func (o *ObfsPacketConn) SetMode(mode ObfsMode) {
+	o.stunMode.Store(mode == ObfsModeSTUN)
 }
 
 // SetQUICFilter enables stateless dropping of unscrambled payloads that do not
@@ -198,13 +241,17 @@ func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
 // WriteTo prepends a fresh 16-byte IV, adds randomized trailing padding (0..64 B
 // within MTU), and encrypts the datagram with AES-256-CTR.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	prefixLen := 0
+	if o.stunMode.Load() {
+		prefixLen = stunPrefixSize
+	}
 	padLen := 0
-	maxRoom := obfsMaxPacketBytes - (ObfsSaltSize + obfsPadLenSize + len(p))
+	maxRoom := obfsMaxPacketBytes - (prefixLen + ObfsSaltSize + obfsPadLenSize + len(p))
 	if maxRoom > 0 {
 		limit := min(obfsMaxRandomPad, maxRoom)
 		padLen = cryptoRandInt(0, limit)
 	}
-	need := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + padLen
 	var out []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -214,19 +261,30 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	} else {
 		out = make([]byte, need)
 	}
-	if _, err := io.ReadFull(rand.Reader, out[:ObfsSaltSize]); err != nil {
+	encStart := 0
+	if prefixLen == stunPrefixSize {
+		// Alternate Binding Request (0x0001) / Indication (0x0011) header + length + cookie.
+		out[0] = 0x00
+		if len(p)%2 == 0 {
+			out[1] = 0x01
+		} else {
+			out[1] = 0x11
+		}
+		binary.BigEndian.PutUint16(out[2:4], uint16(ObfsSaltSize+obfsPadLenSize+len(p)+padLen))
+		copy(out[4:8], stunMagicCookie[:])
+		encStart = stunPrefixSize
+	}
+	if _, err := io.ReadFull(rand.Reader, out[encStart:encStart+ObfsSaltSize]); err != nil {
 		return 0, err
 	}
 	// Build plaintext in-place after the 16B IV, then encrypt in-place with AES-256-CTR.
-	body := out[ObfsSaltSize:]
+	body := out[encStart+ObfsSaltSize:]
 	body[0] = byte(padLen)
 	copy(body[1:1+len(p)], p)
 	if padLen > 0 {
-		// Deterministic zero/random tail is encrypted by AES-256-CTR with fresh IV,
-		// so ciphertext is indistinguishable from uniform randomness with zero extra rand.Read.
 		clear(body[1+len(p):])
 	}
-	o.xorStream(body, body, out[:ObfsSaltSize])
+	o.xorStream(body, body, out[encStart:encStart+ObfsSaltSize])
 	_, err := o.PacketConn.WriteTo(out, o.hopWriteAddr(addr))
 	if err != nil {
 		return 0, err
@@ -237,7 +295,11 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // ReadFrom strips the 16-byte IV, decrypts with AES-256-CTR, strips trailing
 // random padding, and optionally drops non-QUIC probes statelessly.
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	need := ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad
+	prefixLen := 0
+	if o.stunMode.Load() {
+		prefixLen = stunPrefixSize
+	}
+	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad
 	var buf []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -252,12 +314,22 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return 0, addr, err
 		}
-		if n <= ObfsSaltSize+obfsPadLenSize {
+		if n <= prefixLen+ObfsSaltSize+obfsPadLenSize {
 			o.droppedProbes.Add(1)
 			continue
 		}
-		body := buf[ObfsSaltSize:n]
-		o.xorStream(body, body, buf[:ObfsSaltSize])
+		encStart := 0
+		if prefixLen == stunPrefixSize {
+			if buf[0] != 0x00 || (buf[1] != 0x01 && buf[1] != 0x11) ||
+				buf[4] != stunMagicCookie[0] || buf[5] != stunMagicCookie[1] ||
+				buf[6] != stunMagicCookie[2] || buf[7] != stunMagicCookie[3] {
+				o.droppedProbes.Add(1)
+				continue
+			}
+			encStart = stunPrefixSize
+		}
+		body := buf[encStart+ObfsSaltSize : n]
+		o.xorStream(body, body, buf[encStart:encStart+ObfsSaltSize])
 		padLen := int(body[0])
 		if padLen > obfsMaxRandomPad || 1+padLen >= len(body) {
 			o.droppedProbes.Add(1)

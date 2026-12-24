@@ -3,6 +3,7 @@ package hynext
 import (
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go/congestion"
@@ -17,6 +18,26 @@ const (
 	defaultMaxRateBps      = uint64(180 * 1024 * 1024 / 8) // 180 Mbps stable ceiling
 	pacerMaxBurstPackets   = 16
 )
+
+var configuredMaxRateBps atomic.Uint64
+
+// SetDefaultMaxRateMbps sets the process-wide AdaptiveHumanCC max rate ceiling
+// in Mbps (0 resets to the built-in 180 Mbps default). Race-free.
+func SetDefaultMaxRateMbps(mbps uint64) {
+	if mbps == 0 {
+		configuredMaxRateBps.Store(0)
+		return
+	}
+	configuredMaxRateBps.Store(mbps * 1024 * 1024 / 8)
+}
+
+// DefaultMaxRateMbps returns the active AdaptiveHumanCC max rate ceiling in Mbps.
+func DefaultMaxRateMbps() uint64 {
+	if v := configuredMaxRateBps.Load(); v > 0 {
+		return v * 8 / (1024 * 1024)
+	}
+	return defaultMaxRateBps * 8 / (1024 * 1024)
+}
 
 // AdaptiveHumanCC implements both hynext.CongestionController and
 // sagernet/quic-go/congestion.CongestionControl.
@@ -66,7 +87,11 @@ func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 		initialRateBps = uint64(40 * 1024 * 1024 / 8) // 40 Mbps (~5.0 MB/s) initial ramp
 	}
 	if maxRateBps == 0 {
-		maxRateBps = defaultMaxRateBps
+		if v := configuredMaxRateBps.Load(); v > 0 {
+			maxRateBps = v
+		} else {
+			maxRateBps = defaultMaxRateBps
+		}
 	}
 	minRate := min(defaultMinRateBps, maxRateBps)
 	initialRateBps = min(maxRateBps, max(minRate, initialRateBps))

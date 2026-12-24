@@ -20,7 +20,9 @@ func main() {
 	uriFlag := flag.String("uri", "", "Optional hynext:// share URI (overrides matching CLI flags)")
 	serverAddr := flag.String("server", "", "Remote hynext-server address (host:port)")
 	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
-	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with PSK-derived salted scramble")
+	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
+	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match server)")
+	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
 	mimicHop := flag.String("mimic-hop", "", "Optional comma-separated .mimic JSON profiles for live ProfileHopper rotation")
@@ -39,6 +41,11 @@ func main() {
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
 	ioTimeout := flag.Duration("io-timeout", 10*time.Minute, "Read/write IO timeout")
 	flag.Parse()
+
+	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(*quicObfsMode)); err != nil {
+		log.Fatalf("hynext-client: %v", err)
+	}
+	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
 
 	if *uriFlag != "" {
 		prof, err := hynext.ParseShareURI(*uriFlag)
