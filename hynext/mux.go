@@ -314,13 +314,15 @@ drain:
 				if !s.idleExpired.Swap(true) {
 					_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
 					_ = local.SetReadDeadline(time.Now())
-					if tc, ok := local.(interface{ CloseWrite() error }); ok {
-						_ = tc.CloseWrite()
-					} else {
-						_ = local.Close()
-					}
+					// Keep local write-half open until peer FIN or second idle
+					// timeout so late in-flight peer data can be delivered cleanly.
 					timer.Reset(timeout)
 					continue
+				}
+				if tc, ok := local.(interface{ CloseWrite() error }); ok {
+					_ = tc.CloseWrite()
+				} else {
+					_ = local.Close()
 				}
 				break drain
 			}

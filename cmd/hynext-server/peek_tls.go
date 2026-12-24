@@ -123,8 +123,12 @@ func (l *peekTLSListener) handleRaw(raw net.Conn) {
 		return
 	}
 	tlsConn := tls.Server(pc, l.tlsCfg)
+	qTimer := time.NewTimer(l.peekTimeout)
+	defer qTimer.Stop()
 	select {
 	case l.outCh <- tlsConn:
+	case <-qTimer.C:
+		_ = tlsConn.Close()
 	case <-l.doneCh:
 		_ = tlsConn.Close()
 	}
