@@ -80,6 +80,17 @@ func ServerTLSConfig(certFile, keyFile, selfSignedCN string) (*tls.Config, error
 	}, nil
 }
 
+// ServerTLSConfigWithH2 returns a TLS 1.3-only server config advertising
+// both "h2" and "http/1.1" ALPN protocols for parity with Caddy/nginx JA4S.
+func ServerTLSConfigWithH2(certFile, keyFile, selfSignedCN string) (*tls.Config, error) {
+	cfg, err := ServerTLSConfig(certFile, keyFile, selfSignedCN)
+	if err != nil {
+		return nil, err
+	}
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	return cfg, nil
+}
+
 // ClientTLSConfig returns a TLS 1.3-only client config with configurable SNI.
 func ClientTLSConfig(serverName string, insecure bool) *tls.Config {
 	return &tls.Config{
