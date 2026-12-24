@@ -37,7 +37,7 @@ func main() {
 	tlsDesync := flag.Bool("tls-desync", true, "Split initial TLS ClientHello across TCP writes against DPI")
 	tlsInsecure := flag.Bool("tls-insecure", false, "Skip TLS certificate verification (self-signed testing only)")
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
-	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
+	ioTimeout := flag.Duration("io-timeout", 10*time.Minute, "Read/write IO timeout")
 	flag.Parse()
 
 	if *uriFlag != "" {

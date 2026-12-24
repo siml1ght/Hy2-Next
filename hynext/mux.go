@@ -293,8 +293,15 @@ drain:
 			s.touch()
 		case <-timer.C:
 			// Also bound the wait for a response after the local read half ended.
+			// Send a graceful FIN (StreamClose) rather than hard RST so clients
+			// like NekoBox do not log "forcibly closed" on ordinary idle tabs.
 			if s.idle() >= timeout {
-				s.reset(ac)
+				_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
+				s.finish()
+				_ = local.SetReadDeadline(time.Now())
+				if tc, ok := local.(interface{ CloseWrite() error }); ok {
+					_ = tc.CloseWrite()
+				}
 				break drain
 			}
 			timer.Reset(timeout)

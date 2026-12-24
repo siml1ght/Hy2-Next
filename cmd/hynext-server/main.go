@@ -34,7 +34,7 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "Optional path to TLS private key PEM")
 	tlsCN := flag.String("tls-cn", "example.com", "CommonName for auto-generated self-signed TLS cert")
 	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
-	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
+	ioTimeout := flag.Duration("io-timeout", 10*time.Minute, "Read/write IO timeout")
 	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "Upstream dial timeout")
 	statsInterval := flag.Duration("stats-interval", 60*time.Second, "Periodic server stats log interval (0 disables)")
 	flag.Parse()
