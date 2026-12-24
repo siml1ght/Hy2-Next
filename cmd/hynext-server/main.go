@@ -1,0 +1,177 @@
+package main
+
+import (
+	"crypto/tls"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/sagernet/quic-go"
+	"github.com/siml1ght/Hy2-Next/hynext"
+)
+
+func main() {
+	listenAddr := flag.String("listen", ":19443", "TCP address to listen on")
+	quicListen := flag.String("quic-listen", "", "Optional UDP address for QUIC (defaults to -listen when -quic=true)")
+	enableQUIC := flag.Bool("quic", true, "Also listen on UDP/QUIC (second transport)")
+	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with PSK-derived salted scramble")
+	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
+	usersFile := flag.String("users-file", "", "Optional JSON file mapping userID -> PSK for multi-user auth")
+	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
+	mimicHop := flag.String("mimic-hop", "", "Optional comma-separated .mimic JSON profiles for live ProfileHopper rotation")
+	hopDuration := flag.Duration("hop-duration", hynext.DefaultHopDuration, "Time interval before rotating mimic profile")
+	hopBytes := flag.Uint64("hop-bytes", hynext.DefaultHopBytes, "Bytes sent before rotating mimic profile")
+	burstSmear := flag.Bool("burst-smear", true, "Split and jitter first 3 KB of each Mux stream against TLS-in-TLS classifiers")
+	decoyUpstream := flag.String("decoy-upstream", "", "Optional local HTTP decoy upstream (e.g. 127.0.0.1:8080) for unauthenticated probes")
+	useTLS := flag.Bool("tls", true, "Wrap TCP transport in TLS 1.3 (recommended against DPI)")
+	tlsCert := flag.String("tls-cert", "", "Optional path to TLS certificate PEM")
+	tlsKey := flag.String("tls-key", "", "Optional path to TLS private key PEM")
+	tlsCN := flag.String("tls-cn", "example.com", "CommonName for auto-generated self-signed TLS cert")
+	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
+	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
+	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "Upstream dial timeout")
+	flag.Parse()
+
+	var users *hynext.UserStore
+	if *usersFile != "" {
+		u, err := hynext.LoadUsersFile(*usersFile)
+		if err != nil {
+			log.Fatalf("hynext-server: load users file: %v", err)
+		}
+		users = u
+	}
+	psk := *pskFlag
+	if psk == "" {
+		psk = os.Getenv("HYNEXT_PSK")
+	}
+	if psk == "" && users == nil {
+		log.Fatal("hynext-server: PSK or -users-file is required (-psk, HYNEXT_PSK, or -users-file)")
+	}
+	if psk != "" && users != nil {
+		if err := users.Set("default", []byte(psk)); err != nil {
+			log.Fatalf("hynext-server: add default user: %v", err)
+		}
+	}
+
+	var profile *hynext.MimicProfile
+	if *mimicPath != "" {
+		p, err := hynext.LoadMimicProfile(*mimicPath)
+		if err != nil {
+			log.Fatalf("hynext-server: load mimic profile: %v", err)
+		}
+		profile = p
+	} else {
+		profile = hynext.DefaultMimicProfile()
+	}
+
+	var hopProfiles []*hynext.MimicProfile
+	if *mimicHop != "" {
+		hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
+		if err != nil {
+			log.Fatalf("hynext-server: load mimic-hop profiles: %v", err)
+		}
+		hopProfiles = hp
+		if *mimicPath == "" {
+			profile = hopProfiles[0]
+		}
+	}
+
+	var decoyFn func(net.Conn)
+	if *decoyUpstream != "" {
+		decoyFn = hynext.NewReverseDecoyHandler(*decoyUpstream)
+	}
+
+	srv, err := hynext.NewProxyServer(hynext.ProxyServerConfig{
+		PSK:              []byte(psk),
+		Users:            users,
+		Profile:          profile,
+		HopProfiles:      hopProfiles,
+		HopDuration:      *hopDuration,
+		HopBytes:         *hopBytes,
+		BurstSmear:       *burstSmear,
+		DecoyHandler:     decoyFn,
+		HandshakeTimeout: *hsTimeout,
+		IOTimeout:        *ioTimeout,
+		DialTimeout:      *dialTimeout,
+	})
+	if err != nil {
+		log.Fatalf("hynext-server: init: %v", err)
+	}
+
+	rawLn, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("hynext-server: listen %s: %v", *listenAddr, err)
+	}
+
+	ln := rawLn
+	if *useTLS {
+		tlsCfg, err := hynext.ServerTLSConfig(*tlsCert, *tlsKey, *tlsCN)
+		if err != nil {
+			_ = rawLn.Close()
+			log.Fatalf("hynext-server: TLS config: %v", err)
+		}
+		ln = tls.NewListener(rawLn, tlsCfg)
+	}
+
+	var qLn *hynext.QUICListener
+	if *enableQUIC {
+		qAddr := *quicListen
+		if qAddr == "" {
+			qAddr = *listenAddr
+		}
+		qTLSCfg, err := hynext.ServerQUICTLSConfig(*tlsCert, *tlsKey, *tlsCN)
+		if err != nil {
+			_ = ln.Close()
+			log.Fatalf("hynext-server: QUIC TLS config: %v", err)
+		}
+		var obfsPSK []byte
+		if *quicObfs {
+			obfsPSK = []byte(psk)
+		}
+		qLn, err = hynext.ListenQUICWithObfs(qAddr, qTLSCfg, obfsPSK)
+		if err != nil {
+			_ = ln.Close()
+			log.Fatalf("hynext-server: listen QUIC %s: %v", qAddr, err)
+		}
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Println("hynext-server: shutting down")
+		_ = ln.Close()
+		if qLn != nil {
+			_ = qLn.Close()
+		}
+	}()
+
+	userCount := 1
+	if users != nil {
+		userCount = users.Count()
+	}
+	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, profile=%s, mode=%s, hop=%d, smear=%v, users=%d, decoy=%q)",
+		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, userCount, *decoyUpstream)
+
+	var wg sync.WaitGroup
+	if qLn != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := srv.ServeQUIC(qLn); err != nil && !errors.Is(err, quic.ErrServerClosed) {
+				log.Printf("hynext-server: QUIC serve error: %v", err)
+			}
+		}()
+	}
+
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Fatalf("hynext-server: serve: %v", err)
+	}
+	wg.Wait()
+}

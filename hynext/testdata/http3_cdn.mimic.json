@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "name": "http3-cdn-light",
+  "mode": "http3-cdn",
+  "max_payload": 1180,
+  "padding": {
+    "min_frame": 160,
+    "max_frame": 1280,
+    "target_buckets": [
+      { "size": 256, "weight": 20 },
+      { "size": 512, "weight": 25 },
+      { "size": 1024, "weight": 30 },
+      { "size": 1280, "weight": 25 }
+    ],
+    "filler_mode": "structured"
+  },
+  "timing": {
+    "min_iat_ms": 0,
+    "max_iat_ms": 12
+  }
+}

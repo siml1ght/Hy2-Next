@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "name": "https-bulk-stream",
+  "mode": "http3-cdn",
+  "max_payload": 15800,
+  "padding": {
+    "min_frame": 1024,
+    "max_frame": 16000,
+    "target_buckets": [
+      { "size": 4096, "weight": 15 },
+      { "size": 8192, "weight": 25 },
+      { "size": 12288, "weight": 30 },
+      { "size": 16000, "weight": 30 }
+    ],
+    "filler_mode": "structured"
+  },
+  "timing": {
+    "min_iat_ms": 0,
+    "max_iat_ms": 0
+  }
+}

@@ -1,0 +1,193 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/siml1ght/Hy2-Next/hynext"
+)
+
+func main() {
+	listenAddr := flag.String("listen", "127.0.0.1:1088", "Local SOCKS5 TCP address to listen on")
+	serverAddr := flag.String("server", "", "Remote hynext-server address (host:port)")
+	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
+	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with PSK-derived salted scramble")
+	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
+	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
+	mimicHop := flag.String("mimic-hop", "", "Optional comma-separated .mimic JSON profiles for live ProfileHopper rotation")
+	hopDuration := flag.Duration("hop-duration", hynext.DefaultHopDuration, "Time interval before rotating mimic profile")
+	hopBytes := flag.Uint64("hop-bytes", hynext.DefaultHopBytes, "Bytes sent before rotating mimic profile")
+	burstSmear := flag.Bool("burst-smear", true, "Split and jitter first 3 KB of each Mux stream against TLS-in-TLS classifiers")
+	udpPortRange := flag.String("udp-port-range", "", "Optional UDP port range for QUIC port hopping (e.g. 19400-19499)")
+	useTLS := flag.Bool("tls", true, "Wrap TCP transport in TLS 1.3 (recommended against DPI)")
+	useMux := flag.Bool("mux", true, "Multiplex SOCKS5 streams over persistent tunnel(s)")
+	poolSize := flag.Int("pool", 2, "Number of parallel mux tunnels (round-robin, 1..8)")
+	tlsSNI := flag.String("tls-sni", "example.com", "TLS ServerName (SNI) to send in ClientHello")
+	tlsFP := flag.String("tls-fp", "chrome", "TLS ClientHello fingerprint: chrome, firefox, or go")
+	tlsDesync := flag.Bool("tls-desync", true, "Split initial TLS ClientHello across TCP writes against DPI")
+	tlsInsecure := flag.Bool("tls-insecure", false, "Skip TLS certificate verification (self-signed testing only)")
+	hsTimeout := flag.Duration("handshake-timeout", 5*time.Second, "Handshake timeout")
+	ioTimeout := flag.Duration("io-timeout", 2*time.Minute, "Read/write IO timeout")
+	flag.Parse()
+
+	if *serverAddr == "" {
+		log.Fatal("hynext-client: -server host:port is required")
+	}
+	psk := *pskFlag
+	if psk == "" {
+		psk = os.Getenv("HYNEXT_PSK")
+	}
+	if psk == "" {
+		log.Fatal("hynext-client: PSK is required (-psk or HYNEXT_PSK)")
+	}
+
+	var profile *hynext.MimicProfile
+	if *mimicPath != "" {
+		p, err := hynext.LoadMimicProfile(*mimicPath)
+		if err != nil {
+			log.Fatalf("hynext-client: load mimic profile: %v", err)
+		}
+		profile = p
+	} else {
+		profile = hynext.DefaultMimicProfile()
+	}
+
+	var desync hynext.PacketDesync
+	if *tlsDesync {
+		desync = hynext.NewClientHelloSplitter()
+	}
+	tcpDial := func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		if *useTLS {
+			return hynext.DialUTLS13WithDesyncContext(ctx, addr, *tlsSNI, *tlsInsecure, *tlsFP, desync, timeout)
+		}
+		d := &net.Dialer{Timeout: timeout}
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	var obfsPSK []byte
+	if *quicObfs {
+		obfsPSK = []byte(psk)
+	}
+	var portRange hynext.PortRange
+	hasPortRange := false
+	if *udpPortRange != "" {
+		pr, err := hynext.ParsePortRange(*udpPortRange)
+		if err != nil {
+			log.Fatalf("hynext-client: %v", err)
+		}
+		portRange = pr
+		hasPortRange = true
+	}
+	quicDial := func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		target := addr
+		if hasPortRange {
+			target = portRange.PickAddr(addr)
+		}
+		return hynext.DialQUICWithObfsContext(ctx, target, *tlsSNI, *tlsInsecure, obfsPSK, timeout)
+	}
+
+	var dialRemoteCtx func(ctx context.Context, addr string) (net.Conn, error)
+	switch strings.ToLower(strings.TrimSpace(*transport)) {
+	case "quic":
+		dialRemoteCtx = func(ctx context.Context, addr string) (net.Conn, error) {
+			c, err := quicDial(ctx, addr, *hsTimeout)
+			if err == nil {
+				log.Printf("hynext-client: connected via quic (obfs=%v)", *quicObfs)
+			}
+			return c, err
+		}
+	case "tcp":
+		dialRemoteCtx = func(ctx context.Context, addr string) (net.Conn, error) {
+			c, err := tcpDial(ctx, addr, *hsTimeout)
+			if err == nil {
+				log.Printf("hynext-client: connected via tcp (fp=%s)", *tlsFP)
+			}
+			return c, err
+		}
+	case "auto", "":
+		fd := &hynext.FailoverDialer{
+			PrimaryName:         "quic",
+			PrimaryTimeout:      hynext.DefaultQUICProbeTimeout,
+			PrimaryDialContext:  quicDial,
+			FallbackName:        "tcp",
+			FallbackDialContext: tcpDial,
+			Cooldown:            hynext.DefaultFailoverCooldown,
+			OnSelect: func(selected string, fbErr error) {
+				if fbErr != nil {
+					log.Printf("hynext-client: quic failed (%v), fell back to %s", fbErr, selected)
+				} else {
+					log.Printf("hynext-client: connected via %s", selected)
+				}
+			},
+		}
+		dialRemoteCtx = func(ctx context.Context, addr string) (net.Conn, error) {
+			return fd.DialContext(ctx, addr, *hsTimeout)
+		}
+	default:
+		log.Fatalf("hynext-client: invalid -transport %q (use auto, quic, or tcp)", *transport)
+	}
+
+	if *poolSize < 1 {
+		*poolSize = 1
+	} else if *poolSize > 8 {
+		*poolSize = 8
+	}
+
+	var hopProfiles []*hynext.MimicProfile
+	if *mimicHop != "" {
+		hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
+		if err != nil {
+			log.Fatalf("hynext-client: load mimic-hop profiles: %v", err)
+		}
+		hopProfiles = hp
+		if *mimicPath == "" {
+			profile = hopProfiles[0]
+		}
+	}
+
+	cli, err := hynext.NewSOCKS5Client(hynext.SOCKS5ClientConfig{
+		ServerAddr:       *serverAddr,
+		PSK:              []byte(psk),
+		Profile:          profile,
+		HopProfiles:      hopProfiles,
+		HopDuration:      *hopDuration,
+		HopBytes:         *hopBytes,
+		BurstSmear:       *burstSmear,
+		HandshakeTimeout: *hsTimeout,
+		IOTimeout:        *ioTimeout,
+		Mux:               *useMux,
+		PoolSize:          *poolSize,
+		DialRemoteContext: dialRemoteCtx,
+	})
+	if err != nil {
+		log.Fatalf("hynext-client: init: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("hynext-client: listen %s: %v", *listenAddr, err)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Println("hynext-client: shutting down")
+		_ = ln.Close()
+		cli.Close()
+	}()
+
+	log.Printf("hynext-client SOCKS5 listening on %s -> %s (transport=%s, mux=%v, pool=%d, fp=%s, sni=%s, profile=%s, hop=%d, smear=%v, udp_range=%q)",
+		ln.Addr().String(), *serverAddr, *transport, *useMux, *poolSize, *tlsFP, *tlsSNI, profile.Name, len(hopProfiles), *burstSmear, *udpPortRange)
+
+	if err := cli.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Fatalf("hynext-client: serve: %v", err)
+	}
+}

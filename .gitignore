@@ -1,0 +1,18 @@
+# Binaries & build outputs
+/hynext-server
+/hynext-client
+*.exe
+*.apk
+*.jks
+*.keystore
+*.zip
+
+# Secrets & local runtime files
+*.psk
+*.key
+*.pem
+*.crt
+*.env
+users.json
+*.log
+*.pid

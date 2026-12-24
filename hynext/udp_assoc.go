@@ -1,0 +1,440 @@
+package hynext
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// udpAssocTarget is the sentinel target opened over HyNext to establish
+	// a SOCKS5 UDP ASSOCIATE relay stream (RFC 1928 cmd 0x03).
+	udpAssocTarget = "udp-assoc"
+
+	maxUDPAddrLen     = 260
+	maxUDPPayload     = 65507
+	udpReadBufSize    = 65535
+	udpDNSTimeout     = 3 * time.Second
+	udpDNSCacheTTL    = 30 * time.Second
+	udpDNSCacheMaxLen = 128
+)
+
+var (
+	errInvalidUDPFrame = errors.New("hynext: invalid UDP relay frame")
+	errUDPFrag         = errors.New("hynext: fragmented SOCKS5 UDP not supported")
+)
+
+type udpDNSEntry struct {
+	ip        net.IP
+	expiresAt time.Time
+}
+
+type udpResolver struct {
+	cache map[string]udpDNSEntry
+}
+
+func (r *udpResolver) resolve(ctx context.Context, target string) (*net.UDPAddr, error) {
+	if ap, err := netip.ParseAddrPort(target); err == nil {
+		return net.UDPAddrFromAddrPort(ap), nil
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, ErrInvalidTarget
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: port}, nil
+	}
+
+	now := time.Now()
+	if r.cache != nil {
+		if entry, ok := r.cache[host]; ok && now.Before(entry.expiresAt) {
+			return &net.UDPAddr{IP: entry.ip, Port: port}, nil
+		}
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, udpDNSTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil || len(ips) == 0 {
+		if err == nil {
+			err = ErrInvalidTarget
+		}
+		return nil, err
+	}
+	chosen := ips[0].IP
+	for _, candidate := range ips {
+		if ip4 := candidate.IP.To4(); ip4 != nil {
+			chosen = ip4
+			break
+		}
+	}
+	if r.cache == nil {
+		r.cache = make(map[string]udpDNSEntry, 16)
+	}
+	if len(r.cache) >= udpDNSCacheMaxLen {
+		for k, v := range r.cache {
+			if !now.Before(v.expiresAt) {
+				delete(r.cache, k)
+			}
+		}
+		if len(r.cache) >= udpDNSCacheMaxLen {
+			clear(r.cache)
+		}
+	}
+	r.cache[host] = udpDNSEntry{ip: chosen, expiresAt: now.Add(udpDNSCacheTTL)}
+	return &net.UDPAddr{IP: chosen, Port: port}, nil
+}
+
+// encodeUDPFrame encodes one datagram for transport over a HyNext stream:
+// [uint16 addrLen][addr "host:port"][uint16 dataLen][data].
+func encodeUDPFrame(addr string, data []byte) ([]byte, error) {
+	if len(addr) == 0 || len(addr) > maxUDPAddrLen || len(data) > maxUDPPayload {
+		return nil, errInvalidUDPFrame
+	}
+	buf := make([]byte, 4+len(addr)+len(data))
+	binary.BigEndian.PutUint16(buf[0:2], uint16(len(addr)))
+	copy(buf[2:2+len(addr)], addr)
+	binary.BigEndian.PutUint16(buf[2+len(addr):4+len(addr)], uint16(len(data)))
+	copy(buf[4+len(addr):], data)
+	return buf, nil
+}
+
+// readUDPFrame reads one length-prefixed datagram from r.
+func readUDPFrame(r io.Reader) (string, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return "", nil, err
+	}
+	addrLen := int(binary.BigEndian.Uint16(hdr[:]))
+	if addrLen == 0 || addrLen > maxUDPAddrLen {
+		return "", nil, errInvalidUDPFrame
+	}
+	addrBuf := make([]byte, addrLen+2)
+	if _, err := io.ReadFull(r, addrBuf); err != nil {
+		return "", nil, err
+	}
+	addr := string(addrBuf[:addrLen])
+	dataLen := int(binary.BigEndian.Uint16(addrBuf[addrLen:]))
+	if dataLen > maxUDPPayload {
+		return "", nil, errInvalidUDPFrame
+	}
+	var data []byte
+	if dataLen > 0 {
+		data = make([]byte, dataLen)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return "", nil, err
+		}
+	}
+	return addr, data, nil
+}
+
+// parseSOCKS5UDPHeader parses RFC 1928 §7 UDP request header.
+func parseSOCKS5UDPHeader(pkt []byte) (string, []byte, error) {
+	if len(pkt) < 4 {
+		return "", nil, errInvalidUDPFrame
+	}
+	if pkt[2] != 0x00 {
+		return "", nil, errUDPFrag
+	}
+	var host string
+	var off int
+	switch pkt[3] {
+	case 0x01: // IPv4
+		if len(pkt) < 10 {
+			return "", nil, errInvalidUDPFrame
+		}
+		host = net.IP(pkt[4:8]).String()
+		off = 8
+	case 0x03: // Domain
+		if len(pkt) < 5 {
+			return "", nil, errInvalidUDPFrame
+		}
+		dlen := int(pkt[4])
+		if dlen == 0 || len(pkt) < 5+dlen+2 {
+			return "", nil, errInvalidUDPFrame
+		}
+		host = string(pkt[5 : 5+dlen])
+		off = 5 + dlen
+	case 0x04: // IPv6
+		if len(pkt) < 22 {
+			return "", nil, errInvalidUDPFrame
+		}
+		host = net.IP(pkt[4:20]).String()
+		off = 20
+	default:
+		return "", nil, errInvalidUDPFrame
+	}
+	port := binary.BigEndian.Uint16(pkt[off : off+2])
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if err := validateTarget(target); err != nil {
+		return "", nil, err
+	}
+	return target, pkt[off+2:], nil
+}
+
+// buildSOCKS5UDPHeader wraps payload with an RFC 1928 §7 UDP header.
+func buildSOCKS5UDPHeader(srcAddr string, payload []byte) ([]byte, error) {
+	host, portStr, err := net.SplitHostPort(srcAddr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, ErrInvalidTarget
+	}
+	ip := net.ParseIP(host)
+	var out []byte
+	if ip4 := ip.To4(); ip4 != nil {
+		out = make([]byte, 10+len(payload))
+		out[3] = 0x01
+		copy(out[4:8], ip4)
+		binary.BigEndian.PutUint16(out[8:10], uint16(port))
+		copy(out[10:], payload)
+		return out, nil
+	}
+	if ip16 := ip.To16(); ip16 != nil {
+		out = make([]byte, 22+len(payload))
+		out[3] = 0x04
+		copy(out[4:20], ip16)
+		binary.BigEndian.PutUint16(out[20:22], uint16(port))
+		copy(out[22:], payload)
+		return out, nil
+	}
+	if len(host) == 0 || len(host) > 255 {
+		return nil, ErrInvalidTarget
+	}
+	out = make([]byte, 7+len(host)+len(payload))
+	out[3] = 0x03
+	out[4] = byte(len(host))
+	copy(out[5:5+len(host)], host)
+	binary.BigEndian.PutUint16(out[5+len(host):7+len(host)], uint16(port))
+	copy(out[7+len(host):], payload)
+	return out, nil
+}
+
+// buildSOCKS5BindReply constructs an RFC 1928 reply carrying the bound UDP IP:port.
+func buildSOCKS5BindReply(addr *net.UDPAddr) []byte {
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		rep := make([]byte, 10)
+		rep[0] = 0x05
+		rep[3] = 0x01
+		copy(rep[4:8], ip4)
+		binary.BigEndian.PutUint16(rep[8:10], uint16(addr.Port))
+		return rep
+	}
+	ip16 := addr.IP.To16()
+	if ip16 == nil {
+		ip16 = net.IPv6loopback
+	}
+	rep := make([]byte, 22)
+	rep[0] = 0x05
+	rep[3] = 0x04
+	copy(rep[4:20], ip16)
+	binary.BigEndian.PutUint16(rep[20:22], uint16(addr.Port))
+	return rep
+}
+
+// serveUDPAssoc runs the server-side UDP relay over a HyNext stream connection.
+func (s *ProxyServer) serveUDPAssoc(ctx context.Context, stream net.Conn, ioTimeout time.Duration) {
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		_ = stream.Close()
+		return
+	}
+	assocCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer pc.Close()
+	defer stream.Close()
+
+	stop := context.AfterFunc(assocCtx, func() {
+		_ = pc.Close()
+		_ = stream.Close()
+	})
+	defer stop()
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// stream -> outbound UDP
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		var resolver udpResolver
+		for {
+			_ = stream.SetReadDeadline(time.Now().Add(ioTimeout))
+			target, data, err := readUDPFrame(stream)
+			if err != nil {
+				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+					continue
+				}
+				return
+			}
+			if validateTarget(target) != nil {
+				continue
+			}
+			raddr, err := resolver.resolve(assocCtx, target)
+			if err != nil {
+				if assocCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			_ = pc.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := pc.WriteTo(data, raddr); err == nil {
+				lastActivity.Store(time.Now().UnixNano())
+			}
+		}
+	}()
+
+	// inbound UDP -> stream
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		buf := make([]byte, udpReadBufSize)
+		for {
+			_ = pc.SetReadDeadline(time.Now().Add(ioTimeout))
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+					continue
+				}
+				return
+			}
+			frame, err := encodeUDPFrame(from.String(), buf[:n])
+			if err != nil {
+				continue
+			}
+			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := stream.Write(frame); err != nil {
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}()
+
+	wg.Wait()
+}
+
+// runClientUDPAssoc bridges a local SOCKS5 UDP socket to a HyNext UDP-assoc stream.
+// It terminates immediately when any side closes (including the TCP control conn, RFC 1928 §6).
+func runClientUDPAssoc(ctx context.Context, ctrlTCP net.Conn, localUDP net.PacketConn, stream net.Conn, allowedIP net.IP, ioTimeout time.Duration) {
+	assocCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer localUDP.Close()
+	defer stream.Close()
+
+	stop := context.AfterFunc(assocCtx, func() {
+		_ = localUDP.Close()
+		_ = stream.Close()
+		_ = ctrlTCP.Close()
+	})
+	defer stop()
+
+	var clientAddr atomic.Pointer[net.UDPAddr]
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	// Watch TCP control connection; closing it terminates the association.
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		var tmp [1]byte
+		for {
+			_ = ctrlTCP.SetReadDeadline(time.Now().Add(ioTimeout))
+			_, err := ctrlTCP.Read(tmp[:])
+			if err != nil {
+				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+					continue
+				}
+				return
+			}
+			return
+		}
+	}()
+
+	// local UDP -> stream
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		buf := make([]byte, udpReadBufSize)
+		for {
+			_ = localUDP.SetReadDeadline(time.Now().Add(ioTimeout))
+			n, from, err := localUDP.ReadFrom(buf)
+			if err != nil {
+				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+					continue
+				}
+				return
+			}
+			udpFrom, ok := from.(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			if allowedIP != nil && !allowedIP.IsUnspecified() && !udpFrom.IP.Equal(allowedIP) && !udpFrom.IP.IsLoopback() {
+				continue
+			}
+			target, payload, err := parseSOCKS5UDPHeader(buf[:n])
+			if err != nil {
+				continue
+			}
+			clientAddr.Store(udpFrom)
+			frame, err := encodeUDPFrame(target, payload)
+			if err != nil {
+				continue
+			}
+			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := stream.Write(frame); err != nil {
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}()
+
+	// stream -> local UDP
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		for {
+			_ = stream.SetReadDeadline(time.Now().Add(ioTimeout))
+			srcAddr, payload, err := readUDPFrame(stream)
+			if err != nil {
+				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+					continue
+				}
+				return
+			}
+			ca := clientAddr.Load()
+			if ca == nil {
+				continue
+			}
+			pkt, err := buildSOCKS5UDPHeader(srcAddr, payload)
+			if err != nil {
+				continue
+			}
+			_ = localUDP.SetWriteDeadline(time.Now().Add(ioTimeout))
+			if _, err := localUDP.WriteTo(pkt, ca); err != nil {
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}()
+
+	wg.Wait()
+}
