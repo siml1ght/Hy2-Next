@@ -663,26 +663,21 @@ func (c *AEADFrameConn) readActiveFrame() (byte, []byte, int, error) {
 	}
 }
 
-// readFrameWithTimeout reads a single frame using a temporary read deadline
+// readFrameWithTimeout reads a single frame using a per-call read deadline
 // (e.g. HandshakeTimeout for Hello/ConnectOK) without mutating c.timeout.
 func (c *AEADFrameConn) readFrameWithTimeout(d time.Duration) (byte, []byte, int, error) {
 	if d <= 0 {
 		return c.ReadFrame()
 	}
-	c.readMu.Lock()
-	prev := c.timeout
-	c.timeout = d
-	c.readMu.Unlock()
-	defer func() {
-		c.readMu.Lock()
-		c.timeout = prev
-		c.readMu.Unlock()
-	}()
-	return c.ReadFrame()
+	return c.readFrame(d)
 }
 
 // ReadFrame reads, decrypts, and authenticates a single AES-256-GCM frame.
 func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
+	return c.readFrame(c.timeout)
+}
+
+func (c *AEADFrameConn) readFrame(timeout time.Duration) (byte, []byte, int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
@@ -690,7 +685,7 @@ func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 		return 0, nil, 0, ErrNonceExhaust
 	}
 
-	_ = c.conn.SetReadDeadline(time.Now().Add(c.timeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 	// Once any part of a frame is consumed, resume at the exact offset. Allow
 	// one extra IO interval for the entire frame, never one per fragment.
 	extended := false
@@ -701,7 +696,7 @@ func (c *AEADFrameConn) ReadFrame() (byte, []byte, int, error) {
 		}
 		if isTimeoutErr(err) && !extended {
 			extended = true
-			_ = c.conn.SetReadDeadline(time.Now().Add(c.timeout))
+			_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 			_, err = io.ReadFull(c.conn, buf[n:])
 		}
 		if err != nil {

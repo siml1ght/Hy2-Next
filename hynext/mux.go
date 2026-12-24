@@ -304,12 +304,17 @@ drain:
 			// Also bound the wait for a response after the local read half ended.
 			// Send a graceful FIN (StreamClose) rather than hard RST so clients
 			// like NekoBox do not log "forcibly closed" on ordinary idle tabs.
+			// Keep draining peer data until peer sends FIN or a second idle window
+			// expires, avoiding StreamReset if the peer sends late data in flight.
 			if s.idle() >= timeout {
-				s.idleExpired.Store(true)
-				_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
-				_ = local.SetReadDeadline(time.Now())
-				if tc, ok := local.(interface{ CloseWrite() error }); ok {
-					_ = tc.CloseWrite()
+				if !s.idleExpired.Swap(true) {
+					_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
+					_ = local.SetReadDeadline(time.Now())
+					if tc, ok := local.(interface{ CloseWrite() error }); ok {
+						_ = tc.CloseWrite()
+					}
+					timer.Reset(timeout)
+					continue
 				}
 				break drain
 			}
@@ -632,8 +637,7 @@ func (m *MuxClientSession) isHealthy() bool {
 }
 
 // retire marks the session draining so no new streams are assigned to it,
-// closing it immediately if idle, when the last active stream finishes, or
-// once the bounded grace window expires (preventing zombie QUIC accumulation).
+// closing it immediately if idle or once the last active stream finishes.
 func (m *MuxClientSession) retire() {
 	m.retireAfter(defaultRetireGrace)
 }

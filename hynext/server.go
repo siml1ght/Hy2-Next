@@ -1,6 +1,7 @@
 package hynext
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -110,7 +111,14 @@ func DefaultDecoyHandler(conn net.Conn) { defaultDecoyHandler(conn) }
 func defaultDecoyHandler(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	var sink [1024]byte
-	_, _ = conn.Read(sink[:])
+	total := 0
+	for total < len(sink) {
+		n, err := conn.Read(sink[total:])
+		total += n
+		if err != nil || bytes.Contains(sink[:total], []byte("\r\n\r\n")) {
+			break
+		}
+	}
 	_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 28\r\nConnection: close\r\n\r\n<!doctype html><html></html>"))
 }
 
