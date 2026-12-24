@@ -24,9 +24,11 @@ const (
 	slowBulkMinBytes int64 = 512 * 1024
 	slowBulkMinBps   int64 = 250 * 1024
 
-	// Cap lifetime of retired (churned/unhealthy) tunnels so lingering idle
-	// streams never accumulate dozens of zombie QUIC connections on the VPS.
-	defaultRetireGrace = 60 * time.Second
+	// Cap lifetime of retired (churned/unhealthy) tunnels at the default idle
+	// window (10m) so live long-lived streams (WebSocket, Discord, RDP/Jump,
+	// SSE) are never severed mid-session after 60s. Empty retired sessions
+	// still close immediately.
+	defaultRetireGrace = 10 * time.Minute
 )
 
 func abortConn(c net.Conn) {
