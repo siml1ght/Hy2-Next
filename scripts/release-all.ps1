@@ -191,18 +191,18 @@ if (-not $SkipAPK) {
         if ($eb -ne 0) { Write-Error "gomobile bind failed ($eb)"; exit $eb }
 
         $propsPath = Join-Path $NB4ARoot 'nb4a.properties'
-        $propsText = [System.IO.File]::ReadAllText($propsPath)
+        $propsText = ([System.IO.File]::ReadAllText($propsPath)) -replace "`r`n", "`n"
         $targetVerName = "1.4.2-hynext$ver"
         $shortVer = $ver -replace '^(\d+\.\d+)\.0$', '$1'
         $targetShortName = "1.4.2-hynext$shortVer"
 
-        $curVerName = if ($propsText -match '(?m)^VERSION_NAME=(.+)$') { $Matches[1].Trim() } else { '' }
-        $curVerCode = if ($propsText -match '(?m)^VERSION_CODE=(\d+)$') { [int]$Matches[1] } else { 47 }
+        $curVerName = if ($propsText -match '(?m)^VERSION_NAME=([^\r\n]+)$') { $Matches[1].Trim() } else { '' }
+        $curVerCode = if ($propsText -match '(?m)^VERSION_CODE=(\d+)\r?$') { [int]$Matches[1] } else { 47 }
 
         if ($curVerName -ne $targetVerName -and $curVerName -ne $targetShortName) {
             $newVerCode = $curVerCode + 1
-            $propsText = $propsText -replace '(?m)^VERSION_NAME=.+$', "VERSION_NAME=$targetVerName"
-            $propsText = $propsText -replace '(?m)^VERSION_CODE=\d+$', "VERSION_CODE=$newVerCode"
+            $propsText = $propsText -replace '(?m)^VERSION_NAME=[^\r\n]+$', "VERSION_NAME=$targetVerName"
+            $propsText = $propsText -replace '(?m)^VERSION_CODE=\d+\r?$', "VERSION_CODE=$newVerCode"
             Write-Utf8NoBom $propsPath $propsText
             Write-Output "Updated nb4a.properties -> VERSION_NAME=$targetVerName VERSION_CODE=$newVerCode"
         }

@@ -8,13 +8,13 @@ ENV_FILE="${INSTALL_DIR}/server.env"
 CUR_LINK="${INSTALL_DIR}/hynext-server-current"
 
 VERSION=""
-LISTEN=":19443"
+LISTEN="auto"
 DOMAIN=""
 TLS_CERT=""
 TLS_KEY=""
 OBFS_MODE="auto"
 MAX_RATE_MBPS="180"
-PORT_RANGE=""
+PORT_RANGE="auto"
 DECOY_UPSTREAM=""
 UNINSTALL=0
 
@@ -28,13 +28,13 @@ Usage:
 
 Options:
   --version vX.Y.Z        Install a specific release tag (default: latest)
-  --listen :PORT          Listen address (default: :19443)
+  --listen auto|:PORT     Listen address (default: auto random high port 20000-54999)
   --domain HOST           Domain/SNI for certificate & share URI
   --tls-cert PATH         Path to existing TLS certificate chain
   --tls-key PATH          Path to existing TLS private key
   --obfs-mode MODE        auto | raw | stun (default: auto)
   --max-rate-mbps N       AdaptiveHumanCC ceiling in Mbps (default: 180)
-  --port-range START-END  Optional UDP port hopping redirect via nftables
+  --port-range MODE       auto | none | START-END (default: auto random range via nftables)
   --decoy-upstream ADDR   Optional HTTP decoy upstream (e.g. 127.0.0.1:18080)
   --uninstall             Stop service and remove /opt/hynext
   -h, --help              Show this help
@@ -185,6 +185,35 @@ if [[ -z "$TLS_CERT" || -z "$TLS_KEY" ]]; then
   chmod 644 "$TLS_CERT"
 fi
 
+rand_u16() {
+  od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]'
+}
+
+port_in_use() {
+  local p="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -Huln 2>/dev/null | awk '{print $4}' | grep -Eq ":${p}$" && return 0
+    ss -Htln 2>/dev/null | awk '{print $4}' | grep -Eq ":${p}$" && return 0
+  fi
+  return 1
+}
+
+if [[ "$LISTEN" == "auto" ]]; then
+  PICKED_PORT=""
+  for _ in $(seq 1 20); do
+    CAND=$((20000 + ($(rand_u16) % 35000)))
+    if ! port_in_use "$CAND"; then
+      PICKED_PORT="$CAND"
+      break
+    fi
+  done
+  if [[ -z "$PICKED_PORT" ]]; then
+    PICKED_PORT=$((20000 + ($(rand_u16) % 35000)))
+  fi
+  LISTEN=":${PICKED_PORT}"
+fi
+
+PORT="${LISTEN##*:}"
 ln -sfn "$DEST_BIN" "$CUR_LINK"
 EXEC_ARGS="-listen ${LISTEN} -quic=true -quic-obfs=true -quic-obfs-mode ${OBFS_MODE} -max-rate-mbps ${MAX_RATE_MBPS} -tls=true -tls-cert ${TLS_CERT} -tls-key ${TLS_KEY} -mimic-hop builtin"
 if [[ -n "$DECOY_UPSTREAM" ]]; then
@@ -209,11 +238,27 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-PORT="${LISTEN##*:}"
-if [[ -n "$PORT_RANGE" ]] && command -v nft >/dev/null 2>&1; then
+ACTIVE_PORT_RANGE=""
+if [[ "$PORT_RANGE" == "auto" ]]; then
+  if command -v nft >/dev/null 2>&1; then
+    for _ in $(seq 1 20); do
+      WIDTH=$((120 + ($(rand_u16) % 141)))
+      START=$((20000 + ($(rand_u16) % 39501)))
+      END=$((START + WIDTH))
+      if [[ "$END" -le 59999 ]] && { [[ "$PORT" -lt "$START" ]] || [[ "$PORT" -gt "$END" ]]; }; then
+        ACTIVE_PORT_RANGE="${START}-${END}"
+        break
+      fi
+    done
+  fi
+elif [[ "$PORT_RANGE" != "none" && -n "$PORT_RANGE" ]]; then
+  ACTIVE_PORT_RANGE="$PORT_RANGE"
+fi
+
+if [[ -n "$ACTIVE_PORT_RANGE" ]] && command -v nft >/dev/null 2>&1; then
   nft add table ip hynext_nat 2>/dev/null || true
   nft 'add chain ip hynext_nat prerouting { type nat hook prerouting priority dstnat; policy accept; }' 2>/dev/null || true
-  nft add rule ip hynext_nat prerouting udp dport "$PORT_RANGE" redirect to ":$PORT" 2>/dev/null || true
+  nft add rule ip hynext_nat prerouting udp dport "$ACTIVE_PORT_RANGE" redirect to ":$PORT" 2>/dev/null || true
 fi
 
 systemctl daemon-reload
@@ -233,9 +278,19 @@ fi
 URI="hynext://${PSK}@${HOST}:${PORT}?transport=auto&obfs_mode=stun&tls_sni=${SNI}&mimic_hop=1#HyNext"
 echo ""
 echo "=== Hy2-Next ${TAG} is running ==="
-echo "Service: systemctl status hynext-server"
+echo "Service:    systemctl status hynext-server"
+echo "Listen:     ${LISTEN}"
+if [[ -n "$ACTIVE_PORT_RANGE" ]]; then
+  echo "Port hop:   ${ACTIVE_PORT_RANGE} (nftables UDP redirect -> :${PORT})"
+else
+  echo "Port hop:   disabled (install nftables or pass --port-range START-END)"
+fi
 echo "Share URI (keep secret):"
 echo "  ${URI}"
+if [[ -n "$ACTIVE_PORT_RANGE" ]]; then
+  echo "CLI client example:"
+  echo "  hynext-client-current.exe -listen 127.0.0.1:1088 -udp-port-range ${ACTIVE_PORT_RANGE} -uri \"${URI}\""
+fi
 if [[ "$TLS_CERT" == "${INSTALL_DIR}/tls.crt" ]]; then
   echo ""
   echo "Note: a self-signed certificate was generated."

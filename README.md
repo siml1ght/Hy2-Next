@@ -10,15 +10,17 @@ Custom anti-DPI proxy protocol written in Go, designed for low-fingerprint TLS 1
 ```bash
 curl -fsSL https://raw.githubusercontent.com/siml1ght/Hy2-Next/main/scripts/install-server.sh | sudo bash
 ```
-With your own domain/TLS certificate and UDP port hopping range:
+With your own domain/TLS certificate and a unique random UDP port-hopping range (automatically generated when `--port-range auto`):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/siml1ght/Hy2-Next/main/scripts/install-server.sh | sudo bash -s -- \
   --domain your.domain \
   --tls-cert /path/to/fullchain.pem \
   --tls-key /path/to/privkey.pem \
-  --port-range 19400-19499
+  --port-range auto
 ```
-Re-running the command upgrades the existing installation atomically with automatic rollback on failure while preserving `server.env` and systemd flags. Pass `--uninstall` to remove the service and `/opt/hynext`.
+> **Note:** On fresh installs, `install-server.sh` picks a unique random high listen port (`20000-54999`) and a unique random UDP port-hopping range (`120-260` ports wide via `nftables`) so deployments do not share a static fingerprintable port range. Pass `--listen :PORT` or `--port-range START-END` / `none` to override.
+
+Re-running the command upgrades the existing installation atomically with automatic rollback on failure while preserving `server.env`, listen port, and systemd flags. Pass `--uninstall` to remove the service and `/opt/hynext`.
 
 ### Windows (Client — install & update)
 ```powershell
@@ -70,7 +72,7 @@ docs/CADDY_TCP_FALLBACK.md    caddy-l4 external TLS termination guide
 ```bash
 go build -o hynext-server ./cmd/hynext-server
 HYNEXT_PSK="your-strong-psk" ./hynext-server \
-  -listen :19443 -quic=true -quic-obfs=true -tls=true \
+  -listen :<PORT> -quic=true -quic-obfs=true -tls=true \
   -quic-obfs-mode auto -max-rate-mbps 180 \
   -tls-cert /path/to/fullchain.pem -tls-key /path/to/privkey.pem \
   -mimic-hop builtin \
@@ -79,21 +81,21 @@ HYNEXT_PSK="your-strong-psk" ./hynext-server \
 
 For multi-user mode (`-users-file`), pass a shared `-quic-obfs-psk` (or `HYNEXT_QUIC_OBFS_PSK`) when `-quic=true -quic-obfs=true`; the server fails closed if omitted.
 
-For **UDP port hopping** (`-udp-port-range 19400-19499`), configure `nftables` redirect on the VPS to forward the range to the server's UDP listen port:
+For **UDP port hopping**, pick your own unique high range (`<START>-<END>`) instead of reusing a well-known range, and configure `nftables` redirect on the VPS to forward it to the server's UDP listen port:
 ```bash
-nft add rule ip nat prerouting udp dport 19400-19499 redirect to :19443
+nft add rule ip nat prerouting udp dport <START>-<END> redirect to :<PORT>
 ```
 
 ### Client (SOCKS5)
 ```bash
 go build -o hynext-client ./cmd/hynext-client
 HYNEXT_PSK="your-strong-psk" ./hynext-client \
-  -listen 127.0.0.1:1088 -server your-server:19443 \
+  -listen 127.0.0.1:1088 -server your-server:<PORT> \
   -transport auto -quic-obfs-mode stun \
   -tls=true -tls-desync=true -tls-fp auto -tls-sni your.domain \
   -mux=true -pool 2 -mimic-hop builtin
 ```
-*(Add `-udp-port-range 19400-19499` only after configuring the `nftables` redirect above. Note: `-tls-fp go` automatically disables `-tls-desync` with a warning.)*
+*(Add `-udp-port-range <START>-<END>` only after configuring the `nftables` redirect above. Note: `-tls-fp go` automatically disables `-tls-desync` with a warning.)*
 
 > **Share URI security warning:** `hynext://<psk>@host:port?...` embeds your user `PSK` (and optional `obfs_psk=...` query parameter) in plaintext. Treat share URIs like passwords and never commit or post them publicly.
 
