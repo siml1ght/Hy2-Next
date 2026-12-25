@@ -1,6 +1,7 @@
 package hynext
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -103,14 +104,36 @@ func ClientTLSConfig(serverName string, insecure bool) *tls.Config {
 
 // DialTLS13 establishes a TCP connection and completes a TLS 1.3 handshake within timeout.
 func DialTLS13(addr string, tlsCfg *tls.Config, timeout time.Duration) (net.Conn, error) {
+	return DialTLS13WithDialerContext(context.Background(), nil, addr, tlsCfg, timeout)
+}
+
+// DialTLS13WithDialerContext establishes a TLS 1.3 connection using an optional
+// custom TCP dialer (e.g. sing-box's protected N.Dialer on Android).
+func DialTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Context, string) (net.Conn, error), addr string, tlsCfg *tls.Config, timeout time.Duration) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	dialer := &net.Dialer{Timeout: timeout}
-	rawConn, err := dialer.Dial("tcp", addr)
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var (
+		rawConn net.Conn
+		err     error
+	)
+	if dialTCP != nil {
+		rawConn, err = dialTCP(dialCtx, addr)
+	} else {
+		dialer := &net.Dialer{Timeout: timeout}
+		rawConn, err = dialer.DialContext(dialCtx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
+	stopCancel := context.AfterFunc(dialCtx, func() { _ = rawConn.Close() })
+	defer stopCancel()
 	_ = rawConn.SetDeadline(time.Now().Add(timeout))
 	tlsConn := tls.Client(rawConn, tlsCfg.Clone())
 	if err := tlsConn.Handshake(); err != nil {

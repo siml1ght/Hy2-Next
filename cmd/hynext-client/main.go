@@ -43,12 +43,6 @@ func main() {
 	ioTimeout := flag.Duration("io-timeout", 10*time.Minute, "Read/write IO timeout")
 	flag.Parse()
 
-	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(*quicObfsMode)); err != nil {
-		log.Fatalf("hynext-client: %v", err)
-	}
-	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
-	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
-
 	if *uriFlag != "" {
 		prof, err := hynext.ParseShareURI(*uriFlag)
 		if err != nil {
@@ -66,11 +60,30 @@ func main() {
 		if prof.QUICObfsPSK != "" {
 			*quicObfsPSKFlag = prof.QUICObfsPSK
 		}
+		if prof.QUICObfsMode != "" {
+			*quicObfsMode = prof.QUICObfsMode
+		}
+		if prof.MaxRateMbps > 0 {
+			*maxRateMbps = uint64(prof.MaxRateMbps)
+		}
 		*burstSmear = prof.BurstSmear
 		*sendHello = prof.SendHello
 		*useMux = prof.Mux
 		*tlsDesync = prof.TLSDesync
 	}
+
+	mode := strings.ToLower(strings.TrimSpace(*quicObfsMode))
+	if mode == "" {
+		mode = string(hynext.ObfsModeRaw)
+	}
+	if mode != string(hynext.ObfsModeRaw) && mode != string(hynext.ObfsModeSTUN) {
+		log.Fatalf("hynext-client: unsupported -quic-obfs-mode %q (use raw or stun)", *quicObfsMode)
+	}
+	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(mode)); err != nil {
+		log.Fatalf("hynext-client: %v", err)
+	}
+	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
+	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 
 	if *serverAddr == "" {
 		log.Fatal("hynext-client: -server host:port is required")
@@ -188,12 +201,16 @@ func main() {
 
 	var hopProfiles []*hynext.MimicProfile
 	if *mimicHop != "" {
-		hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
-		if err != nil {
-			log.Fatalf("hynext-client: load mimic-hop profiles: %v", err)
+		if *mimicHop == "builtin" {
+			hopProfiles = hynext.BuiltinMimicProfiles()
+		} else {
+			hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
+			if err != nil {
+				log.Fatalf("hynext-client: load mimic-hop profiles: %v", err)
+			}
+			hopProfiles = hp
 		}
-		hopProfiles = hp
-		if *mimicPath == "" {
+		if *mimicPath == "" && len(hopProfiles) > 0 {
 			profile = hopProfiles[0]
 		}
 	}

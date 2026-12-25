@@ -55,6 +55,12 @@ func DialUTLS13WithDesync(addr, serverName string, insecure bool, fingerprint st
 
 // DialUTLS13WithDesyncContext is DialUTLS13WithDesync honoring parent context cancellation.
 func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, insecure bool, fingerprint string, desync PacketDesync, timeout time.Duration) (net.Conn, error) {
+	return DialUTLS13WithDialerContext(ctx, nil, addr, serverName, insecure, fingerprint, desync, timeout)
+}
+
+// DialUTLS13WithDialerContext is DialUTLS13WithDesyncContext using an optional
+// custom TCP dialer (e.g. sing-box's protected N.Dialer on Android).
+func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Context, string) (net.Conn, error), addr, serverName string, insecure bool, fingerprint string, desync PacketDesync, timeout time.Duration) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -69,7 +75,7 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 		if desync != nil {
 			return nil, fmt.Errorf("hynext: PacketDesync is unsupported with the Go TLS profile")
 		}
-		return DialTLS13(addr, ClientTLSConfig(serverName, insecure), timeout)
+		return DialTLS13WithDialerContext(ctx, dialTCP, addr, ClientTLSConfig(serverName, insecure), timeout)
 	}
 
 	helloID, _, err := SelectClientHelloID(fp)
@@ -77,8 +83,13 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 		return nil, err
 	}
 
-	dialer := &net.Dialer{Timeout: timeout}
-	rawConn, err := dialer.DialContext(dialCtx, "tcp", addr)
+	var rawConn net.Conn
+	if dialTCP != nil {
+		rawConn, err = dialTCP(dialCtx, addr)
+	} else {
+		dialer := &net.Dialer{Timeout: timeout}
+		rawConn, err = dialer.DialContext(dialCtx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +130,9 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 		_ = uConn.Close()
 		return nil, fmt.Errorf("hynext: server negotiated TLS 0x%04x, require TLS 1.3", uConn.ConnectionState().Version)
 	}
+	// Reset Renegotiation after TLS 1.3 handshake (RFC 8446 has no renegotiation)
+	// so ExportKeyingMaterial remains available across uTLS forks (e.g. metacubex/utls).
+	uCfg.Renegotiation = utls.RenegotiateNever
 	_ = uConn.SetDeadline(time.Time{})
 	return uConn, nil
 }

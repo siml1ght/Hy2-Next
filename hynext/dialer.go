@@ -151,6 +151,15 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	return appConn, nil
 }
 
+// ResetSessions immediately closes active and retired mux sessions without
+// permanently closing the Outbound (used on mobile network transitions).
+func (o *Outbound) ResetSessions() {
+	if o == nil || o.client == nil {
+		return
+	}
+	o.client.ResetSessions()
+}
+
 // Close shuts down the underlying mux pool and cancels all active streams.
 func (o *Outbound) Close() error {
 	if o == nil || o.client == nil {

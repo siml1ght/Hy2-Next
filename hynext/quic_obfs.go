@@ -18,10 +18,12 @@ const (
 	// ObfsSaltSize is the per-packet 16-byte random IV prepended by ObfsPacketConn v2.
 	ObfsSaltSize = aes.BlockSize // 16 bytes for AES-256-CTR IV
 
-	obfsPadLenSize     = 1
-	obfsMaxRandomPad   = 64
-	obfsMaxPacketBytes = 1420 // stay below 1500B Ethernet MTU to avoid fragmentation
-	obfsDefaultBufSize = 4096
+	obfsPadLenSize      = 1
+	obfsMaxRandomPad    = 64
+	obfsMaxPacketBytes  = 1420 // stay below 1500B Ethernet MTU to avoid fragmentation
+	obfsDefaultBufSize  = 4096
+	obfsMaxTrackedPeers = 4096
+	obfsPeerTTL         = 15 * time.Minute
 
 	stunHeaderSize = 20 // RFC 5389 §6: type(2) + length(2) + magic cookie(4) + transaction ID(12)
 )
@@ -30,13 +32,47 @@ const (
 type ObfsMode string
 
 const (
-	// ObfsModeRaw sends pure AES-256-CTR ciphertext with 16B IV (default, v0.15+ compat).
+	// ObfsModeRaw sends pure AES-256-CTR ciphertext with 16B IV (default on client, v0.15+ compat).
 	ObfsModeRaw ObfsMode = "raw"
 	// ObfsModeSTUN prepends a 20-byte RFC 5389 STUN header (type, 4-byte-aligned
 	// length, magic cookie, random 12-byte transaction ID) before the IV so
 	// outer UDP packets resemble WebRTC/STUN traffic instead of white noise.
 	ObfsModeSTUN ObfsMode = "stun"
+	// ObfsModeAuto (server-side) accepts BOTH ObfsModeRaw and ObfsModeSTUN
+	// simultaneously on the same UDP socket and replies to each peer in the
+	// framing mode it last authenticated with.
+	ObfsModeAuto ObfsMode = "auto"
 )
+
+const (
+	obfsModeRawInt int32 = iota
+	obfsModeSTUNInt
+	obfsModeAutoInt
+)
+
+func obfsModeToInt(mode ObfsMode) (int32, error) {
+	switch mode {
+	case "", ObfsModeRaw:
+		return obfsModeRawInt, nil
+	case ObfsModeSTUN:
+		return obfsModeSTUNInt, nil
+	case ObfsModeAuto:
+		return obfsModeAutoInt, nil
+	default:
+		return 0, fmt.Errorf("hynext: unsupported obfs mode %q (use raw, stun, or auto)", mode)
+	}
+}
+
+func obfsIntToMode(v int32) ObfsMode {
+	switch v {
+	case obfsModeSTUNInt:
+		return ObfsModeSTUN
+	case obfsModeAutoInt:
+		return ObfsModeAuto
+	default:
+		return ObfsModeRaw
+	}
+}
 
 var (
 	stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
@@ -48,21 +84,22 @@ func isValidSTUNMsgType(t uint16) bool {
 	return t == 0x0001 || t == 0x0011
 }
 
-var defaultObfsSTUN atomic.Bool
+var defaultObfsMode atomic.Int32
 
 // SetDefaultObfsMode configures the default outer UDP mode used by newly
-// constructed ObfsPacketConn instances ("raw" or "stun"). Race-free.
+// constructed ObfsPacketConn instances ("raw", "stun", or "auto"). Race-free.
 func SetDefaultObfsMode(mode ObfsMode) error {
-	switch mode {
-	case "", ObfsModeRaw:
-		defaultObfsSTUN.Store(false)
-		return nil
-	case ObfsModeSTUN:
-		defaultObfsSTUN.Store(true)
-		return nil
-	default:
-		return fmt.Errorf("hynext: unsupported obfs mode %q (use raw or stun)", mode)
+	v, err := obfsModeToInt(mode)
+	if err != nil {
+		return err
 	}
+	defaultObfsMode.Store(v)
+	return nil
+}
+
+type peerModeEntry struct {
+	stun     bool
+	seenNano int64
 }
 
 var obfsBufPool = sync.Pool{
@@ -81,9 +118,12 @@ var obfsBufPool = sync.Pool{
 type ObfsPacketConn struct {
 	net.PacketConn
 	block         cipher.Block
-	stunMode      atomic.Bool
+	mode          atomic.Int32
 	quicFilter    atomic.Bool
 	droppedProbes atomic.Uint64
+
+	peerMu    sync.RWMutex
+	peerModes map[string]peerModeEntry
 
 	hopEnabled   atomic.Bool
 	hopRange     PortRange
@@ -177,15 +217,109 @@ func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
 		PacketConn: inner,
 		block:      block,
 	}
-	if defaultObfsSTUN.Load() {
-		o.stunMode.Store(true)
-	}
+	o.mode.Store(defaultObfsMode.Load())
 	return o
 }
 
-// SetMode selects ObfsModeRaw (default) or ObfsModeSTUN (20B RFC 5389 STUN header).
+// SetMode selects ObfsModeRaw, ObfsModeSTUN, or ObfsModeAuto (server dual-mode).
 func (o *ObfsPacketConn) SetMode(mode ObfsMode) {
-	o.stunMode.Store(mode == ObfsModeSTUN)
+	if v, err := obfsModeToInt(mode); err == nil {
+		o.mode.Store(v)
+	}
+}
+
+// Mode returns the active ObfsMode of this connection.
+func (o *ObfsPacketConn) Mode() ObfsMode {
+	return obfsIntToMode(o.mode.Load())
+}
+
+func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, stun bool) {
+	if addr == nil {
+		return
+	}
+	key := addr.String()
+	now := time.Now().UnixNano()
+	o.peerMu.RLock()
+	if e, ok := o.peerModes[key]; ok && e.stun == stun && now-e.seenNano < int64(time.Minute) {
+		o.peerMu.RUnlock()
+		return
+	}
+	o.peerMu.RUnlock()
+
+	o.peerMu.Lock()
+	defer o.peerMu.Unlock()
+	if o.peerModes == nil {
+		o.peerModes = make(map[string]peerModeEntry, 64)
+	}
+	if _, exists := o.peerModes[key]; !exists && len(o.peerModes) >= obfsMaxTrackedPeers {
+		cutoff := now - int64(obfsPeerTTL)
+		evicted := 0
+		for k, v := range o.peerModes {
+			if v.seenNano < cutoff {
+				delete(o.peerModes, k)
+				evicted++
+			}
+		}
+		if evicted == 0 {
+			var oldestKey string
+			var oldestTime int64 = 1<<63 - 1
+			for k, v := range o.peerModes {
+				if v.seenNano < oldestTime {
+					oldestTime = v.seenNano
+					oldestKey = k
+				}
+			}
+			if oldestKey != "" {
+				delete(o.peerModes, oldestKey)
+			}
+		}
+	}
+	o.peerModes[key] = peerModeEntry{stun: stun, seenNano: now}
+}
+
+func (o *ObfsPacketConn) peerUsesSTUN(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	key := addr.String()
+	o.peerMu.RLock()
+	e := o.peerModes[key]
+	o.peerMu.RUnlock()
+	return e.stun
+}
+
+func isValidSTUNHeader(buf []byte, totalLen int) bool {
+	if totalLen <= stunHeaderSize+ObfsSaltSize+obfsPadLenSize {
+		return false
+	}
+	msgType := binary.BigEndian.Uint16(buf[0:2])
+	msgLen := binary.BigEndian.Uint16(buf[2:4])
+	return isValidSTUNMsgType(msgType) &&
+		buf[4] == stunMagicCookie[0] && buf[5] == stunMagicCookie[1] &&
+		buf[6] == stunMagicCookie[2] && buf[7] == stunMagicCookie[3] &&
+		msgLen%4 == 0 && int(msgLen) == totalLen-stunHeaderSize
+}
+
+func (o *ObfsPacketConn) tryDecrypt(enc, scratch, dst []byte, checkQUIC bool) (int, bool) {
+	if len(enc) <= ObfsSaltSize+obfsPadLenSize {
+		return 0, false
+	}
+	ct := enc[ObfsSaltSize:]
+	plain := scratch[:len(ct)]
+	o.xorStream(plain, ct, enc[:ObfsSaltSize])
+	padLen := int(plain[0])
+	if padLen > obfsMaxRandomPad || 1+padLen >= len(plain) {
+		return 0, false
+	}
+	payload := plain[1 : len(plain)-padLen]
+	if len(payload) > len(dst) {
+		payload = payload[:len(dst)]
+	}
+	if checkQUIC && !isPlausibleQUICPacket(payload) {
+		return 0, false
+	}
+	copy(dst, payload)
+	return len(payload), true
 }
 
 // SetQUICFilter enables stateless dropping of unscrambled payloads that do not
@@ -241,8 +375,13 @@ func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
 // within MTU), and encrypts the datagram with AES-256-CTR.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	prefixLen := 0
-	if o.stunMode.Load() {
+	switch o.mode.Load() {
+	case obfsModeSTUNInt:
 		prefixLen = stunHeaderSize
+	case obfsModeAutoInt:
+		if o.peerUsesSTUN(addr) {
+			prefixLen = stunHeaderSize
+		}
 	}
 	padLen := 0
 	limit := 0
@@ -308,12 +447,13 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 // ReadFrom strips the 16-byte IV, decrypts with AES-256-CTR, strips trailing
 // random padding, and optionally drops non-QUIC probes statelessly.
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	prefixLen := 0
-	if o.stunMode.Load() {
-		prefixLen = stunHeaderSize
+	mode := o.mode.Load()
+	maxPrefix := 0
+	if mode == obfsModeSTUNInt || mode == obfsModeAutoInt {
+		maxPrefix = stunHeaderSize
 	}
 	// Account for up to +3B alignment padding on maximal STUN packets.
-	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad + 4
+	need := maxPrefix + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad + 4
 	var buf []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -323,10 +463,48 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	} else {
 		buf = make([]byte, need)
 	}
+
+	var scratch []byte
+	var scratchPooled *[]byte
+	if mode == obfsModeAutoInt {
+		if need <= obfsDefaultBufSize {
+			scratchPooled = obfsBufPool.Get().(*[]byte)
+			scratch = (*scratchPooled)[:need]
+			defer obfsBufPool.Put(scratchPooled)
+		} else {
+			scratch = make([]byte, need)
+		}
+	}
+
 	for {
 		n, addr, err := o.PacketConn.ReadFrom(buf)
 		if err != nil {
 			return 0, addr, err
+		}
+		curMode := o.mode.Load()
+		checkQUIC := o.quicFilter.Load()
+
+		if curMode == obfsModeAutoInt {
+			if len(scratch) < n {
+				scratch = make([]byte, n)
+			}
+			if isValidSTUNHeader(buf, n) {
+				if nPayload, ok := o.tryDecrypt(buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, true)
+					return nPayload, o.restoreCanonicalAddr(addr), nil
+				}
+			}
+			if nPayload, ok := o.tryDecrypt(buf[:n], scratch, p, checkQUIC); ok {
+				o.recordPeerMode(addr, false)
+				return nPayload, o.restoreCanonicalAddr(addr), nil
+			}
+			o.droppedProbes.Add(1)
+			continue
+		}
+
+		prefixLen := 0
+		if curMode == obfsModeSTUNInt {
+			prefixLen = stunHeaderSize
 		}
 		if n <= prefixLen+ObfsSaltSize+obfsPadLenSize {
 			o.droppedProbes.Add(1)
@@ -334,12 +512,7 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		encStart := 0
 		if prefixLen == stunHeaderSize {
-			msgType := binary.BigEndian.Uint16(buf[0:2])
-			msgLen := binary.BigEndian.Uint16(buf[2:4])
-			if !isValidSTUNMsgType(msgType) ||
-				buf[4] != stunMagicCookie[0] || buf[5] != stunMagicCookie[1] ||
-				buf[6] != stunMagicCookie[2] || buf[7] != stunMagicCookie[3] ||
-				msgLen%4 != 0 || int(msgLen) != n-stunHeaderSize {
+			if !isValidSTUNHeader(buf, n) {
 				o.droppedProbes.Add(1)
 				continue
 			}
@@ -356,7 +529,7 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if len(payload) > len(p) {
 			payload = payload[:len(p)]
 		}
-		if o.quicFilter.Load() && !isPlausibleQUICPacket(payload) {
+		if checkQUIC && !isPlausibleQUICPacket(payload) {
 			o.droppedProbes.Add(1)
 			continue
 		}

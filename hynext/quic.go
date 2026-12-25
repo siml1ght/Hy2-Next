@@ -344,40 +344,109 @@ func DialQUICWithObfsContext(parent context.Context, addr, serverName string, in
 	return DialQUICWithPortHopContext(parent, addr, serverName, insecure, obfsPSK, PortRange{}, timeout)
 }
 
-// DialQUICWithPortHopContext is DialQUICWithObfsContext with optional transparent
-// in-session UDP destination port hopping across portRange (15–40s jitter).
-func DialQUICWithPortHopContext(parent context.Context, addr, serverName string, insecure bool, obfsPSK []byte, portRange PortRange, timeout time.Duration) (net.Conn, error) {
+// QUICDialOptions configures a client QUIC dial with optional caller-owned
+// PacketConn (for Android VpnService socket protection), per-instance obfs
+// mode, port hopping, rate cap, and idle timeout.
+type QUICDialOptions struct {
+	Addr           string
+	RemoteAddr     *net.UDPAddr
+	PacketConn     net.PacketConn
+	ServerName     string
+	Insecure       bool
+	ObfsPSK        []byte
+	ObfsMode       ObfsMode
+	PortRange      PortRange
+	MaxRateMbps    uint64
+	MaxIdleTimeout time.Duration
+	Timeout        time.Duration
+}
+
+// DialQUICWithOptions dials a UDP/QUIC server using opts. When opts.PacketConn
+// is non-nil, DialQUICWithOptions takes ownership of it and closes it on error
+// or when the returned connection closes.
+func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	obfs := len(obfsPSK) > 0
-	tlsCfg := ClientQUICTLSConfig(serverName, insecure)
+	obfs := len(opts.ObfsPSK) > 0
+	if obfs && opts.ObfsMode != "" && opts.ObfsMode != ObfsModeRaw && opts.ObfsMode != ObfsModeSTUN {
+		if opts.PacketConn != nil {
+			_ = opts.PacketConn.Close()
+		}
+		return nil, fmt.Errorf("hynext: unsupported client obfs mode %q (use raw or stun)", opts.ObfsMode)
+	}
+
+	tlsCfg := ClientQUICTLSConfig(opts.ServerName, opts.Insecure)
 	qCfg := defaultQUICConfig(0)
 	qCfg.HandshakeIdleTimeout = timeout
+	if opts.MaxIdleTimeout > 0 {
+		idle := opts.MaxIdleTimeout
+		if idle < 60*time.Second {
+			idle = 60 * time.Second
+		}
+		qCfg.MaxIdleTimeout = idle
+	}
 
 	var conn *quic.Conn
 	var onClose func()
 	var err error
-	if !obfs {
-		conn, err = quic.DialAddr(ctx, addr, tlsCfg, qCfg)
+
+	if opts.PacketConn != nil {
+		basePC := opts.PacketConn
+		udpAddr := opts.RemoteAddr
+		if udpAddr == nil {
+			udpAddr, err = net.ResolveUDPAddr("udp", opts.Addr)
+			if err != nil {
+				_ = basePC.Close()
+				return nil, fmt.Errorf("hynext: resolve udp %s: %w", opts.Addr, err)
+			}
+		}
+		var wirePC net.PacketConn = basePC
+		if obfs {
+			obfsConn := NewObfsPacketConn(basePC, opts.ObfsPSK)
+			if opts.ObfsMode != "" {
+				obfsConn.SetMode(opts.ObfsMode)
+			}
+			if opts.PortRange.Start >= 1 && opts.PortRange.End <= 65535 && opts.PortRange.Start < opts.PortRange.End {
+				obfsConn.SetPortHop(opts.PortRange, 15*time.Second, 40*time.Second)
+			}
+			wirePC = obfsConn
+		}
+		tr := &quic.Transport{Conn: wirePC}
+		conn, err = tr.Dial(ctx, udpAddr, tlsCfg, qCfg)
+		if err != nil {
+			_ = tr.Close()
+			_ = basePC.Close()
+		} else {
+			onClose = func() {
+				_ = tr.Close()
+				_ = basePC.Close()
+			}
+		}
+	} else if !obfs {
+		conn, err = quic.DialAddr(ctx, opts.Addr, tlsCfg, qCfg)
 	} else {
-		udpAddr, rerr := net.ResolveUDPAddr("udp", addr)
+		udpAddr, rerr := net.ResolveUDPAddr("udp", opts.Addr)
 		if rerr != nil {
-			return nil, fmt.Errorf("hynext: resolve udp %s: %w", addr, rerr)
+			return nil, fmt.Errorf("hynext: resolve udp %s: %w", opts.Addr, rerr)
 		}
 		pc, perr := bufferedQUICSocket(":0")
 		if perr != nil {
 			return nil, fmt.Errorf("hynext: listen udp client: %w", perr)
 		}
-		obfsConn := NewObfsPacketConn(pc, obfsPSK)
-		if portRange.Start >= 1 && portRange.End <= 65535 && portRange.Start < portRange.End {
-			obfsConn.SetPortHop(portRange, 15*time.Second, 40*time.Second)
+		obfsConn := NewObfsPacketConn(pc, opts.ObfsPSK)
+		if opts.ObfsMode != "" {
+			obfsConn.SetMode(opts.ObfsMode)
+		}
+		if opts.PortRange.Start >= 1 && opts.PortRange.End <= 65535 && opts.PortRange.Start < opts.PortRange.End {
+			obfsConn.SetPortHop(opts.PortRange, 15*time.Second, 40*time.Second)
 		}
 		tr := &quic.Transport{Conn: obfsConn}
 		conn, err = tr.Dial(ctx, udpAddr, tlsCfg, qCfg)
@@ -392,9 +461,13 @@ func DialQUICWithPortHopContext(parent context.Context, addr, serverName string,
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("hynext: quic dial %s: %w", addr, err)
+		return nil, fmt.Errorf("hynext: quic dial %s: %w", opts.Addr, err)
 	}
-	conn.SetCongestionControl(NewAdaptiveHumanCC(0, 0))
+	var maxRateBps uint64
+	if opts.MaxRateMbps > 0 {
+		maxRateBps = opts.MaxRateMbps * 1024 * 1024 / 8
+	}
+	conn.SetCongestionControl(NewAdaptiveHumanCC(0, maxRateBps))
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = conn.CloseWithError(0, "")
@@ -404,6 +477,19 @@ func DialQUICWithPortHopContext(parent context.Context, addr, serverName string,
 		return nil, fmt.Errorf("hynext: quic open stream: %w", err)
 	}
 	return &quicStreamConn{stream: stream, conn: conn, closeAll: true, onClose: onClose}, nil
+}
+
+// DialQUICWithPortHopContext is DialQUICWithObfsContext with optional transparent
+// in-session UDP destination port hopping across portRange (15–40s jitter).
+func DialQUICWithPortHopContext(parent context.Context, addr, serverName string, insecure bool, obfsPSK []byte, portRange PortRange, timeout time.Duration) (net.Conn, error) {
+	return DialQUICWithOptions(parent, QUICDialOptions{
+		Addr:       addr,
+		ServerName: serverName,
+		Insecure:   insecure,
+		ObfsPSK:    obfsPSK,
+		PortRange:  portRange,
+		Timeout:    timeout,
+	})
 }
 
 // FailoverDialer tries primary (e.g. QUIC) with a short probe timeout,
@@ -422,6 +508,14 @@ type FailoverDialer struct {
 	Cooldown            time.Duration
 	OnSelect            func(selected string, fallbackErr error)
 	Now                 func() time.Time
+}
+
+// ResetCooldown clears failover cooldown state (e.g. after an OS network switch).
+func (f *FailoverDialer) ResetCooldown() {
+	f.mu.Lock()
+	f.cooldownUntil = time.Time{}
+	f.failStreak = 0
+	f.mu.Unlock()
 }
 
 // Dial attempts the primary transport unless it is in cooldown, then falls back.

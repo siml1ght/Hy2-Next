@@ -21,7 +21,7 @@ func main() {
 	enableQUIC := flag.Bool("quic", true, "Also listen on UDP/QUIC (second transport)")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Shared PSK for QUIC UDP obfs (required for multi-user -users-file when -quic-obfs=true)")
-	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match client)")
+	quicObfsMode := flag.String("quic-obfs-mode", "auto", "UDP obfs framing mode: auto (accepts raw + stun), raw, or stun")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	usersFile := flag.String("users-file", "", "Optional JSON file mapping userID -> PSK for multi-user auth")
@@ -81,12 +81,16 @@ func main() {
 
 	var hopProfiles []*hynext.MimicProfile
 	if *mimicHop != "" {
-		hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
-		if err != nil {
-			log.Fatalf("hynext-server: load mimic-hop profiles: %v", err)
+		if *mimicHop == "builtin" {
+			hopProfiles = hynext.BuiltinMimicProfiles()
+		} else {
+			hp, err := hynext.LoadMimicProfilesCSV(*mimicHop)
+			if err != nil {
+				log.Fatalf("hynext-server: load mimic-hop profiles: %v", err)
+			}
+			hopProfiles = hp
 		}
-		hopProfiles = hp
-		if *mimicPath == "" {
+		if *mimicPath == "" && len(hopProfiles) > 0 {
 			profile = hopProfiles[0]
 		}
 	}
@@ -206,8 +210,8 @@ func main() {
 	if users != nil {
 		userCount = users.Count()
 	}
-	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, profile=%s, mode=%s, hop=%d, smear=%v, users=%d, decoy=%q)",
-		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, userCount, *decoyUpstream)
+	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, profile=%s, mode=%s, hop=%d, smear=%v, users=%d, decoy=%q)",
+		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, *quicObfsMode, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, userCount, *decoyUpstream)
 
 	var wg sync.WaitGroup
 	if qLn != nil {

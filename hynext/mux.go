@@ -908,6 +908,33 @@ func (c *SOCKS5Client) Close() {
 	}
 }
 
+// ResetSessions immediately closes active and retired mux sessions (e.g. after
+// an OS network switch) without shutting down the SOCKS5Client itself.
+func (c *SOCKS5Client) ResetSessions() {
+	c.muxMu.Lock()
+	pool := make([]*MuxClientSession, 0, len(c.muxPool)+len(c.retired))
+	for i, s := range c.muxPool {
+		if s != nil {
+			pool = append(pool, s)
+			c.muxPool[i] = nil
+		}
+	}
+	for s := range c.retired {
+		pool = append(pool, s)
+		delete(c.retired, s)
+	}
+	c.retryAfter = time.Time{}
+	if c.slotCond != nil {
+		c.slotCond.Broadcast()
+	}
+	c.muxMu.Unlock()
+	for _, s := range pool {
+		if s != nil {
+			s.close()
+		}
+	}
+}
+
 // bestMuxLocked breaks equal throughput ties round-robin.
 func (c *SOCKS5Client) bestMuxLocked() *MuxClientSession {
 	size := len(c.muxPool)

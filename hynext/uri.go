@@ -26,10 +26,13 @@ type ClientProfile struct {
 	Insecure     bool
 	QUICObfs     bool
 	QUICObfsPSK  string
+	QUICObfsMode string
 	BurstSmear   bool
 	SendHello    bool
 	Mux          bool
 	TLSDesync    bool
+	MimicHop     bool
+	MaxRateMbps  int
 }
 
 // ParseShareURI parses and validates a "hynext://<psk>@<host:port>?...#<name>" link.
@@ -74,10 +77,28 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		Insecure:     parseBoolParam(q.Get("insecure"), false),
 		QUICObfs:     parseBoolParam(q.Get("obfs"), true),
 		QUICObfsPSK:  strings.TrimSpace(q.Get("obfs_psk")),
+		QUICObfsMode: strings.ToLower(strings.TrimSpace(q.Get("obfs_mode"))),
 		BurstSmear:   parseBoolParam(q.Get("smear"), true),
 		SendHello:    parseBoolParam(q.Get("hello"), true),
 		Mux:          parseBoolParam(q.Get("mux"), true),
 		TLSDesync:    parseBoolParam(q.Get("desync"), true),
+		MimicHop:     parseBoolParam(q.Get("mimic_hop"), true),
+		MaxRateMbps:  180,
+	}
+	if p.QUICObfsMode == "" {
+		p.QUICObfsMode = string(ObfsModeRaw)
+	}
+	switch ObfsMode(p.QUICObfsMode) {
+	case ObfsModeRaw, ObfsModeSTUN:
+	default:
+		return nil, fmt.Errorf("hynext: unsupported obfs_mode %q in URI", p.QUICObfsMode)
+	}
+	if rawRate := strings.TrimSpace(q.Get("max_rate")); rawRate != "" {
+		r, err := strconv.Atoi(rawRate)
+		if err != nil || r <= 0 {
+			return nil, fmt.Errorf("hynext: invalid URI max_rate %q", rawRate)
+		}
+		p.MaxRateMbps = r
 	}
 	if p.SNI == "" {
 		p.SNI = host
@@ -154,6 +175,9 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	if p.QUICObfsPSK != "" {
 		q.Set("obfs_psk", p.QUICObfsPSK)
 	}
+	if p.QUICObfsMode != "" && p.QUICObfsMode != string(ObfsModeRaw) {
+		q.Set("obfs_mode", p.QUICObfsMode)
+	}
 	if !p.BurstSmear {
 		q.Set("smear", "0")
 	}
@@ -165,6 +189,12 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	}
 	if !p.TLSDesync {
 		q.Set("desync", "0")
+	}
+	if !p.MimicHop {
+		q.Set("mimic_hop", "0")
+	}
+	if p.MaxRateMbps > 0 && p.MaxRateMbps != 180 {
+		q.Set("max_rate", strconv.Itoa(p.MaxRateMbps))
 	}
 	u := &url.URL{
 		Scheme:   URIScheme,
