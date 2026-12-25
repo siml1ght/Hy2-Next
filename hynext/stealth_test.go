@@ -30,8 +30,8 @@ func TestBurstSmearingSplitsInitialBytesOnly(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("A"), 4096)
 	go func() {
-		var sent uint64
-		_ = writeStreamDataSmear(writer, 7, payload, true, &sent, nil)
+		var sent, sentPad uint64
+		_ = writeStreamDataSmear(writer, 7, payload, true, &sent, &sentPad, nil)
 		_ = writer.WriteClose()
 	}()
 

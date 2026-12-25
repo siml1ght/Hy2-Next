@@ -127,33 +127,63 @@ func decodeUDPFrame(frame []byte) (string, []byte, error) {
 	return addr, frame[4+addrLen:], nil
 }
 
-// readUDPFrame reads one length-prefixed datagram from r.
-func readUDPFrame(r io.Reader) (string, []byte, error) {
+// writeFullUDPFrame writes an entire length-prefixed UDP frame to w.
+// If an error interrupts writing after at least one byte was sent, partial is
+// true and the underlying stream must be closed to prevent frame desync.
+func writeFullUDPFrame(w net.Conn, frame []byte) (partial bool, err error) {
+	total := 0
+	for total < len(frame) {
+		n, werr := w.Write(frame[total:])
+		if n > 0 {
+			total += n
+		}
+		if werr != nil {
+			return total > 0, werr
+		}
+		if n == 0 {
+			return total > 0, io.ErrShortWrite
+		}
+	}
+	return false, nil
+}
+
+// readUDPFrameStrict reads one length-prefixed datagram from r and reports
+// midFrame=true if an error occurred after at least the first frame byte was read.
+func readUDPFrameStrict(r io.Reader) (string, []byte, bool, error) {
 	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return "", nil, err
+	if _, err := io.ReadFull(r, hdr[0:1]); err != nil {
+		return "", nil, false, err
+	}
+	if _, err := io.ReadFull(r, hdr[1:2]); err != nil {
+		return "", nil, true, err
 	}
 	addrLen := int(binary.BigEndian.Uint16(hdr[:]))
 	if addrLen == 0 || addrLen > maxUDPAddrLen {
-		return "", nil, errInvalidUDPFrame
+		return "", nil, true, errInvalidUDPFrame
 	}
 	addrBuf := make([]byte, addrLen+2)
 	if _, err := io.ReadFull(r, addrBuf); err != nil {
-		return "", nil, err
+		return "", nil, true, err
 	}
 	addr := string(addrBuf[:addrLen])
 	dataLen := int(binary.BigEndian.Uint16(addrBuf[addrLen:]))
 	if dataLen > maxUDPPayload {
-		return "", nil, errInvalidUDPFrame
+		return "", nil, true, errInvalidUDPFrame
 	}
 	var data []byte
 	if dataLen > 0 {
 		data = make([]byte, dataLen)
 		if _, err := io.ReadFull(r, data); err != nil {
-			return "", nil, err
+			return "", nil, true, err
 		}
 	}
-	return addr, data, nil
+	return addr, data, false, nil
+}
+
+// readUDPFrame reads one length-prefixed datagram from r.
+func readUDPFrame(r io.Reader) (string, []byte, error) {
+	addr, data, _, err := readUDPFrameStrict(r)
+	return addr, data, err
 }
 
 // parseSOCKS5UDPHeader parses RFC 1928 §7 UDP request header.
@@ -320,9 +350,9 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 		defer cancel()
 		for {
 			_ = stream.SetReadDeadline(time.Now().Add(ioTimeout))
-			target, data, err := readUDPFrame(stream)
+			target, data, midFrame, err := readUDPFrameStrict(stream)
 			if err != nil {
-				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+				if !midFrame && isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
 					continue
 				}
 				return
@@ -369,7 +399,7 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 				}
 			}
 			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := stream.Write(frame); err != nil {
+			if _, err := writeFullUDPFrame(stream, frame); err != nil {
 				return
 			}
 			touch()
@@ -487,7 +517,7 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 				}
 			}
 			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := stream.Write(frame); err != nil {
+			if _, err := writeFullUDPFrame(stream, frame); err != nil {
 				return
 			}
 			touch()
@@ -556,9 +586,9 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 		defer cancel()
 		for {
 			_ = stream.SetReadDeadline(time.Now().Add(ioTimeout))
-			srcAddr, payload, err := readUDPFrame(stream)
+			srcAddr, payload, midFrame, err := readUDPFrameStrict(stream)
 			if err != nil {
-				if isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
+				if !midFrame && isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < ioTimeout {
 					continue
 				}
 				return

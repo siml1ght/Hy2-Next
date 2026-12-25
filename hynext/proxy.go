@@ -160,6 +160,9 @@ func tryReserve(slots chan struct{}) bool {
 func (s *ProxyServer) reserveTarget() bool { return tryReserve(s.targets) }
 func (s *ProxyServer) releaseTarget()      { <-s.targets }
 
+// ActiveTargets returns the number of currently occupied server target slots.
+func (s *ProxyServer) ActiveTargets() int { return len(s.targets) }
+
 func (s *ProxyServer) dialTarget(parent context.Context, target string) (net.Conn, error) {
 	if !tryReserve(s.dials) {
 		return nil, errors.New("hynext: pending dial limit reached")

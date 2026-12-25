@@ -7,18 +7,24 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+
+	"github.com/sagernet/quic-go"
 )
 
 const (
 	// defaultUDPRingCap bounds queued datagrams per UDP relay ring buffer.
 	// When full, the oldest datagram is dropped to eliminate head-of-line blocking.
-	defaultUDPRingCap = 256
-	datagramSeqSize   = 8
+	defaultUDPRingCap           = 256
+	datagramSeqSize             = 8
+	defaultMaxDatagramWireBytes = 1150
 )
 
 var (
 	// ErrDatagramTooShort indicates a truncated encrypted QUIC DATAGRAM frame.
 	ErrDatagramTooShort = errors.New("hynext: datagram shorter than header+tag")
+	// ErrDatagramTooLarge indicates a datagram payload exceeds the safe wire limit
+	// and must fall back to the ordered stream transport.
+	ErrDatagramTooLarge = errors.New("hynext: datagram exceeds max wire size")
 )
 
 // DatagramConn represents an unreliable RFC 9221 datagram transport (e.g. QUIC).
@@ -333,9 +339,15 @@ func (st *dgRecvState) checkReplayWindow(seq uint64, commit bool) bool {
 
 // datagramMux multiplexes unreliable RFC 9221 QUIC DATAGRAM frames across
 // logical UDP stream IDs using [streamID(4)][udpFrame] inside DatagramAEAD.
+// Outgoing sends are decoupled through a bounded drop-oldest ring so callers
+// (and Close) never block on quic-go's finite datagram queue.
 type datagramMux struct {
 	conn DatagramConn
 	aead *DatagramAEAD
+
+	sendRing     *udpRingQueue
+	maxWireBytes atomic.Int32
+	sendOnce     sync.Once
 
 	mu      sync.RWMutex
 	streams map[uint32]*udpRingQueue
@@ -343,11 +355,14 @@ type datagramMux struct {
 }
 
 func newDatagramMux(conn DatagramConn, aead *DatagramAEAD) *datagramMux {
-	return &datagramMux{
-		conn:    conn,
-		aead:    aead,
-		streams: make(map[uint32]*udpRingQueue),
+	m := &datagramMux{
+		conn:     conn,
+		aead:     aead,
+		sendRing: newUDPRingQueue(defaultUDPRingCap),
+		streams:  make(map[uint32]*udpRingQueue),
 	}
+	m.maxWireBytes.Store(defaultMaxDatagramWireBytes)
+	return m
 }
 
 func (m *datagramMux) register(streamID uint32) *udpRingQueue {
@@ -379,14 +394,41 @@ func (m *datagramMux) unregister(streamID uint32) {
 }
 
 func (m *datagramMux) send(streamID uint32, frame []byte) error {
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return ErrMuxClosed
+	}
+	wireLen := datagramSeqSize + streamIDSize + len(frame) + GCMTagSize
+	if wireLen > int(m.maxWireBytes.Load()) {
+		return ErrDatagramTooLarge
+	}
 	plain := make([]byte, streamIDSize+len(frame))
 	binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
 	copy(plain[streamIDSize:], frame)
-	return m.conn.SendDatagram(m.aead.Seal(plain))
+	m.sendRing.Push(m.aead.Seal(plain))
+	return nil
+}
+
+func (m *datagramMux) sendLoop(ctx context.Context) {
+	for {
+		pkt, ok := m.sendRing.Pop(ctx)
+		if !ok {
+			return
+		}
+		if err := m.conn.SendDatagram(pkt); err != nil {
+			var tooLarge *quic.DatagramTooLargeError
+			if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
+				m.maxWireBytes.Store(int32(tooLarge.MaxDatagramPayloadSize))
+			}
+		}
+	}
 }
 
 func (m *datagramMux) run(ctx context.Context) {
 	defer m.close()
+	m.sendOnce.Do(func() { go m.sendLoop(ctx) })
 	for {
 		pkt, err := m.conn.ReceiveDatagram(ctx)
 		if err != nil {
@@ -421,6 +463,7 @@ func (m *datagramMux) close() {
 		delete(m.streams, id)
 	}
 	m.mu.Unlock()
+	m.sendRing.Close()
 	for _, q := range queues {
 		q.Close()
 	}
