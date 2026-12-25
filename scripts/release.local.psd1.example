@@ -1,0 +1,14 @@
+@{
+    SourceRepo            = ''
+    CompatRepo            = ''
+    SingBoxRepo           = ''
+    NB4ARoot              = ''
+    AndroidEnv            = ''
+    JavaHome              = ''
+    ReleaseRoot           = ''
+    WinBinDir             = ''
+    VpsHost               = 'root@your-server.example'
+    SshKey                = '~/.ssh/id_ed25519'
+    LanIp                 = '127.0.0.1'
+    ExpectedApkCertSha256 = ''
+}

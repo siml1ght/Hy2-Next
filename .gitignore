@@ -16,3 +16,6 @@
 users.json
 *.log
 *.pid
+
+# Local maintainer release overrides (never commit)
+scripts/release.local.psd1
