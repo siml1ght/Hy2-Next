@@ -33,11 +33,16 @@ const (
 )
 
 var (
-	defaultHalfCloseGrace         = 60 * time.Second
-	defaultCloseWriteDrainTimeout = 10 * time.Second
+	defaultHalfCloseGrace          = 60 * time.Second
+	defaultCloseWriteDrainTimeout  = 10 * time.Second
+	defaultCloseWriteDrainMaxTotal = 120 * time.Second
 )
 
 func abortConn(c net.Conn) {
+	if ac, ok := c.(abortableConn); ok {
+		_ = ac.Abort(ErrStreamReset)
+		return
+	}
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetLinger(0)
 	}
@@ -86,6 +91,7 @@ type muxStream struct {
 	peerFinAt          time.Time
 	halfCloseGrace     time.Duration
 	closeWriteDrain    time.Duration
+	closeWriteDrainMax time.Duration
 	localWriteInFlight bool
 
 	mu            sync.Mutex
@@ -118,7 +124,11 @@ func (s *muxStream) armReadDeadline(timeout time.Duration) bool {
 	return false
 }
 
-func (s *muxStream) armWriteDeadline(timeout time.Duration, sentClosed bool) {
+func (s *muxStream) isClosingDrain() bool {
+	return s.idleExpired.Load() || s.peerFin.Load()
+}
+
+func (s *muxStream) armWriteDeadline(timeout time.Duration, sentClosed bool) (hardDL time.Time, stall time.Duration) {
 	s.mu.Lock()
 	peerDone := s.fin
 	s.mu.Unlock()
@@ -137,8 +147,15 @@ func (s *muxStream) armWriteDeadline(timeout time.Duration, sentClosed bool) {
 		if s.closeStartedAt.IsZero() {
 			s.closeStartedAt = now
 		}
+		if s.closeWriteDrainMax > 0 {
+			hardDL = s.closeStartedAt.Add(s.closeWriteDrainMax)
+			if hardDL.Before(dl) {
+				dl = hardDL
+			}
+		}
 		if s.closeWriteDrain > 0 {
-			capDL := s.closeStartedAt.Add(s.closeWriteDrain)
+			stall = s.closeWriteDrain
+			capDL := now.Add(s.closeWriteDrain)
 			if capDL.Before(dl) {
 				dl = capDL
 			}
@@ -148,6 +165,7 @@ func (s *muxStream) armWriteDeadline(timeout time.Duration, sentClosed bool) {
 	if s.local != nil {
 		_ = s.local.SetWriteDeadline(dl)
 	}
+	return hardDL, stall
 }
 
 func (s *muxStream) endLocalWrite() {
@@ -159,24 +177,40 @@ func (s *muxStream) endLocalWrite() {
 func (s *muxStream) shortenWriteDeadlineOnClose() {
 	s.deadlineMu.Lock()
 	defer s.deadlineMu.Unlock()
+	now := time.Now()
 	if s.closeStartedAt.IsZero() {
-		s.closeStartedAt = time.Now()
+		s.closeStartedAt = now
 	}
 	if s.localWriteInFlight && !s.aborted.Load() && s.local != nil && s.closeWriteDrain > 0 {
-		_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+		dl := now.Add(s.closeWriteDrain)
+		if s.closeWriteDrainMax > 0 {
+			hardDL := s.closeStartedAt.Add(s.closeWriteDrainMax)
+			if hardDL.Before(dl) {
+				dl = hardDL
+			}
+		}
+		_ = s.local.SetWriteDeadline(dl)
 	}
 }
 
 func (s *muxStream) signalIdleExpired() {
 	s.deadlineMu.Lock()
 	s.idleExpired.Store(true)
+	now := time.Now()
 	if s.closeStartedAt.IsZero() {
-		s.closeStartedAt = time.Now()
+		s.closeStartedAt = now
 	}
 	if s.local != nil {
-		_ = s.local.SetReadDeadline(time.Now())
+		_ = s.local.SetReadDeadline(now)
 		if s.localWriteInFlight && !s.aborted.Load() && s.closeWriteDrain > 0 {
-			_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+			dl := now.Add(s.closeWriteDrain)
+			if s.closeWriteDrainMax > 0 {
+				hardDL := s.closeStartedAt.Add(s.closeWriteDrainMax)
+				if hardDL.Before(dl) {
+					dl = hardDL
+				}
+			}
+			_ = s.local.SetWriteDeadline(dl)
 		}
 	}
 	s.deadlineMu.Unlock()
@@ -187,7 +221,13 @@ func (s *muxStream) onSenderDone() {
 	if s.localWriteInFlight && !s.aborted.Load() && s.local != nil && s.halfCloseGrace > 0 {
 		dl := time.Now().Add(s.halfCloseGrace)
 		if !s.closeStartedAt.IsZero() && s.closeWriteDrain > 0 {
-			capDL := s.closeStartedAt.Add(s.closeWriteDrain)
+			capDL := time.Now().Add(s.closeWriteDrain)
+			if s.closeWriteDrainMax > 0 {
+				hardDL := s.closeStartedAt.Add(s.closeWriteDrainMax)
+				if hardDL.Before(capDL) {
+					capDL = hardDL
+				}
+			}
 			if capDL.Before(dl) {
 				dl = capDL
 			}
@@ -214,7 +254,14 @@ func (s *muxStream) onPeerFIN() {
 			_ = s.local.SetReadDeadline(now.Add(s.halfCloseGrace))
 		}
 		if s.localWriteInFlight && s.closeWriteDrain > 0 {
-			_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+			dl := now.Add(s.closeWriteDrain)
+			if s.closeWriteDrainMax > 0 {
+				hardDL := s.closeStartedAt.Add(s.closeWriteDrainMax)
+				if hardDL.Before(dl) {
+					dl = hardDL
+				}
+			}
+			_ = s.local.SetWriteDeadline(dl)
 		}
 	}
 	s.deadlineMu.Unlock()
@@ -390,10 +437,18 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 	if timeout > 0 && timeout < closeWriteDrain {
 		closeWriteDrain = timeout
 	}
+	closeWriteDrainMax := defaultCloseWriteDrainMaxTotal
+	if timeout > 0 && timeout < closeWriteDrainMax {
+		closeWriteDrainMax = timeout
+	}
+	if closeWriteDrainMax < closeWriteDrain {
+		closeWriteDrainMax = closeWriteDrain
+	}
 	s.deadlineMu.Lock()
 	s.local = local
 	s.halfCloseGrace = halfCloseGrace
 	s.closeWriteDrain = closeWriteDrain
+	s.closeWriteDrainMax = closeWriteDrainMax
 	s.deadlineMu.Unlock()
 	if s.aborted.Load() {
 		abortConn(local)
@@ -536,18 +591,50 @@ drain:
 			if sentClosed {
 				sentClosedAt = time.Now()
 			}
-			s.armWriteDeadline(timeout, sentClosed)
-			n, err := local.Write(data)
-			s.endLocalWrite()
+			written := 0
+			var writeErr error
+			for written < len(data) {
+				chunk := data[written:]
+				if s.isClosingDrain() && len(chunk) > 4096 {
+					chunk = chunk[:4096]
+				}
+				hardDL, stall := s.armWriteDeadline(timeout, sentClosed)
+				n, err := local.Write(chunk)
+				s.endLocalWrite()
+				written += n
+				received += int64(n)
+				if n > 0 {
+					s.touch()
+					if sentClosed {
+						sentClosedAt = time.Now()
+					}
+				}
+				if err == nil {
+					if n == 0 {
+						writeErr = io.ErrShortWrite
+						break
+					}
+					continue
+				}
+				if n > 0 && isTimeoutErr(err) && !s.aborted.Load() && (hardDL.IsZero() || time.Now().Before(hardDL)) {
+					madeRecentProgress := true
+					if wp, ok := local.(writeProgressConn); ok && stall > 0 {
+						lp := wp.LastWriteProgress()
+						if lp.IsZero() || time.Since(lp) >= stall {
+							madeRecentProgress = false
+						}
+					}
+					if madeRecentProgress {
+						continue
+					}
+				}
+				writeErr = err
+				break
+			}
 			s.releaseBytes(len(data))
-			received += int64(n)
-			if err != nil || n != len(data) {
+			if writeErr != nil || written != len(data) {
 				s.reset(ac)
 				break drain
-			}
-			s.touch()
-			if sentClosed {
-				sentClosedAt = time.Now()
 			}
 		case <-timer.C:
 			// Also bound the wait for a response after the local read half ended.
@@ -786,6 +873,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			releaseTarget := sync.OnceFunc(s.releaseTarget)
 			defer func() {
 				st.finish()
 				st.releaseBytes(-1)
@@ -793,8 +881,8 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 				delete(streams, streamID)
 				streamsMu.Unlock()
 				// Release target slot BEFORE any potentially blocking tunnel write
-				// (Wave 1.1 P1-4), and only send RST for established streams.
-				s.releaseTarget()
+				// (Wave 1.1 P1-4, Wave 1.2 P1-1), and only send RST for established streams.
+				releaseTarget()
 				if st.established.Load() && !st.peerFin.Load() && !st.aborted.Load() && ctx.Err() == nil {
 					st.reset(ac)
 				}
@@ -837,6 +925,8 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 			upstream, err := s.dialTarget(dialCtx, target)
 			cancelDial()
 			if err != nil {
+				// Release quota before potentially blocking StreamClose write (Wave 1.2 P1-1).
+				releaseTarget()
 				if !st.aborted.Load() {
 					_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(streamID, nil))
 				}
@@ -1104,7 +1194,13 @@ func (m *MuxClientSession) readLoop() {
 
 // Relay opens a logical stream for target and relays it bidirectionally with local.
 func (m *MuxClientSession) Relay(local net.Conn, target string, ioTimeout time.Duration) error {
-	_, err := m.relay(local, target, ioTimeout, func() error {
+	return m.RelayContext(context.Background(), local, target, ioTimeout)
+}
+
+// RelayContext opens a logical stream for target, honoring ctx while waiting for
+// StreamOK, then relays bidirectionally with local independent of ctx.
+func (m *MuxClientSession) RelayContext(ctx context.Context, local net.Conn, target string, ioTimeout time.Duration) error {
+	_, err := m.relayContext(ctx, local, target, ioTimeout, func() error {
 		_ = local.SetWriteDeadline(time.Now().Add(ioTimeout))
 		_, err := local.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return err
@@ -1114,15 +1210,26 @@ func (m *MuxClientSession) Relay(local net.Conn, target string, ioTimeout time.D
 
 // The first return value records whether onReady was already invoked.
 func (m *MuxClientSession) relay(local net.Conn, target string, ioTimeout time.Duration, onReady func() error) (bool, error) {
+	return m.relayContext(context.Background(), local, target, ioTimeout, onReady)
+}
+
+func (m *MuxClientSession) relayContext(openCtx context.Context, local net.Conn, target string, ioTimeout time.Duration, onReady func() error) (bool, error) {
 	if onReady == nil {
-		return m.relayWithDG(local, target, ioTimeout, nil)
+		return m.relayWithDGContext(openCtx, local, target, ioTimeout, nil)
 	}
-	return m.relayWithDG(local, target, ioTimeout, func(_ uint32, _ *datagramMux, _ *udpRingQueue, _ func()) error {
+	return m.relayWithDGContext(openCtx, local, target, ioTimeout, func(_ uint32, _ *datagramMux, _ *udpRingQueue, _ func()) error {
 		return onReady()
 	})
 }
 
 func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout time.Duration, onReady func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error) (bool, error) {
+	return m.relayWithDGContext(context.Background(), local, target, ioTimeout, onReady)
+}
+
+func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net.Conn, target string, ioTimeout time.Duration, onReady func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error) (bool, error) {
+	if openCtx != nil && openCtx.Err() != nil {
+		return false, openCtx.Err()
+	}
 	streamID := m.nextID.Add(1)
 	st := newMuxStream(streamID)
 	st.isUDP = (target == udpAssocTarget)
@@ -1169,6 +1276,10 @@ func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout 
 		return false, errors.Join(ErrMuxClosed, err)
 	}
 
+	var openDone <-chan struct{}
+	if openCtx != nil {
+		openDone = openCtx.Done()
+	}
 	timer := time.NewTimer(ioTimeout)
 	defer timer.Stop()
 	select {
@@ -1180,6 +1291,9 @@ func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout 
 			return false, ErrStreamReset
 		}
 		st.established.Store(true)
+	case <-openDone:
+		st.reset(m.ac)
+		return false, openCtx.Err()
 	case <-timer.C:
 		st.reset(m.ac)
 		return false, ErrStreamReset

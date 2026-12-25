@@ -8,35 +8,50 @@ import (
 	"time"
 )
 
-const defaultPipeBufSize = 64 * 1024
+const (
+	defaultPipeBufSize = 64 * 1024
+	initialPipeBufSize = 4 * 1024
+)
+
+type abortableConn interface {
+	Abort(err error) error
+}
+
+type writeProgressConn interface {
+	LastWriteProgress() time.Time
+}
 
 type pipeAddr struct{}
 
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
-// pipeHalf is a bounded O(1) ring buffer with independent read/write shutdown
-// and reusable deadline timers.
+// pipeHalf is a bounded, lazily allocated, growable O(1) ring buffer with
+// independent read/write shutdown, abort errors, and reusable deadline timers.
 type pipeHalf struct {
-	mu          sync.Mutex
-	rCond       *sync.Cond
-	wCond       *sync.Cond
-	buf         []byte
-	head        int
-	count       int
-	writeClosed bool
-	readClosed  bool
-	rDeadline   time.Time
-	wDeadline   time.Time
-	rTimer      *time.Timer
-	wTimer      *time.Timer
+	mu                sync.Mutex
+	rCond             *sync.Cond
+	wCond             *sync.Cond
+	buf               []byte
+	maxCap            int
+	head              int
+	count             int
+	writeClosed       bool
+	readClosed        bool
+	writeAbortErr     error
+	readAbortErr      error
+	lastWriteProgress time.Time
+	rDeadline         time.Time
+	wDeadline         time.Time
+	rTimer            *time.Timer
+	wTimer            *time.Timer
 }
 
 func newPipeHalf(capacity int) *pipeHalf {
 	if capacity <= 0 {
 		capacity = defaultPipeBufSize
 	}
-	h := &pipeHalf{buf: make([]byte, capacity)}
+	h := &pipeHalf{maxCap: capacity}
 	h.rCond = sync.NewCond(&h.mu)
 	h.wCond = sync.NewCond(&h.mu)
 	return h
@@ -49,17 +64,30 @@ func (h *pipeHalf) read(p []byte) (int, error) {
 	if h.readClosed {
 		return 0, net.ErrClosed
 	}
+	// Expired ReadDeadline must be respected even when buffered data exists (Wave 1.2 P1-3).
+	if !h.rDeadline.IsZero() && !time.Now().Before(h.rDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	for h.count == 0 {
 		if h.readClosed {
 			return 0, net.ErrClosed
 		}
 		if h.writeClosed {
+			if h.writeAbortErr != nil {
+				return 0, h.writeAbortErr
+			}
 			return 0, io.EOF
 		}
 		if !h.rDeadline.IsZero() && !time.Now().Before(h.rDeadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
 		h.rCond.Wait()
+	}
+	if h.readClosed {
+		return 0, net.ErrClosed
+	}
+	if !h.rDeadline.IsZero() && !time.Now().Before(h.rDeadline) {
+		return 0, os.ErrDeadlineExceeded
 	}
 	capLen := len(h.buf)
 	toRead := len(p)
@@ -83,20 +111,55 @@ func (h *pipeHalf) read(p []byte) (int, error) {
 func (h *pipeHalf) write(p []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	capLen := len(h.buf)
 	written := 0
 	for written < len(p) {
-		if h.writeClosed || h.readClosed {
+		if h.writeClosed {
+			return written, io.ErrClosedPipe
+		}
+		if h.readClosed {
+			if h.readAbortErr != nil {
+				return written, h.readAbortErr
+			}
 			return written, io.ErrClosedPipe
 		}
 		if !h.wDeadline.IsZero() && !time.Now().Before(h.wDeadline) {
 			return written, os.ErrDeadlineExceeded
 		}
-		avail := capLen - h.count
-		if avail <= 0 {
-			h.wCond.Wait()
-			continue
+		if len(h.buf) == 0 {
+			initCap := initialPipeBufSize
+			for initCap < len(p) && initCap < h.maxCap {
+				initCap *= 2
+			}
+			if initCap > h.maxCap {
+				initCap = h.maxCap
+			}
+			h.buf = make([]byte, initCap)
 		}
+		avail := len(h.buf) - h.count
+		if avail <= 0 {
+			if len(h.buf) < h.maxCap {
+				newCap := len(h.buf) * 2
+				if newCap > h.maxCap {
+					newCap = h.maxCap
+				}
+				newBuf := make([]byte, newCap)
+				first := len(h.buf) - h.head
+				if first > h.count {
+					first = h.count
+				}
+				copy(newBuf[:first], h.buf[h.head:h.head+first])
+				if first < h.count {
+					copy(newBuf[first:h.count], h.buf[:h.count-first])
+				}
+				h.buf = newBuf
+				h.head = 0
+				avail = newCap - h.count
+			} else {
+				h.wCond.Wait()
+				continue
+			}
+		}
+		capLen := len(h.buf)
 		chunk := len(p) - written
 		if chunk > avail {
 			chunk = avail
@@ -112,9 +175,57 @@ func (h *pipeHalf) write(p []byte) (int, error) {
 		}
 		h.count += chunk
 		written += chunk
+		h.lastWriteProgress = time.Now()
 		h.rCond.Broadcast()
 	}
 	return written, nil
+}
+
+func (h *pipeHalf) abortWrite(err error) {
+	h.mu.Lock()
+	if !h.writeClosed {
+		h.writeClosed = true
+		if err == nil {
+			err = ErrStreamReset
+		}
+		h.writeAbortErr = err
+		if h.wTimer != nil {
+			h.wTimer.Stop()
+		}
+		if h.rTimer != nil {
+			h.rTimer.Stop()
+		}
+		h.rCond.Broadcast()
+		h.wCond.Broadcast()
+	}
+	h.mu.Unlock()
+}
+
+func (h *pipeHalf) abortRead(err error) {
+	h.mu.Lock()
+	if !h.readClosed {
+		h.readClosed = true
+		if err == nil {
+			err = ErrStreamReset
+		}
+		h.readAbortErr = err
+		if h.rTimer != nil {
+			h.rTimer.Stop()
+		}
+		if h.wTimer != nil {
+			h.wTimer.Stop()
+		}
+		h.rCond.Broadcast()
+		h.wCond.Broadcast()
+	}
+	h.mu.Unlock()
+}
+
+func (h *pipeHalf) lastWriteTime() time.Time {
+	h.mu.Lock()
+	t := h.lastWriteProgress
+	h.mu.Unlock()
+	return t
 }
 
 func (h *pipeHalf) closeWrite() {
@@ -219,6 +330,12 @@ func (c *halfCloseConn) Close() error {
 	c.out.closeWrite()
 	return nil
 }
+func (c *halfCloseConn) Abort(err error) error {
+	c.in.abortRead(err)
+	c.out.abortWrite(err)
+	return nil
+}
+func (c *halfCloseConn) LastWriteProgress() time.Time { return c.out.lastWriteTime() }
 func (c *halfCloseConn) LocalAddr() net.Addr  { return pipeAddr{} }
 func (c *halfCloseConn) RemoteAddr() net.Addr { return pipeAddr{} }
 func (c *halfCloseConn) SetDeadline(t time.Time) error {

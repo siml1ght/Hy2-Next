@@ -131,6 +131,11 @@ func (q *udpRingQueue) PopWait(ctx context.Context, deadline time.Time, wake <-c
 			q.mu.Unlock()
 			return nil, false, net.ErrClosed
 		}
+		// Expired ReadDeadline must be respected even when datagrams are queued (Wave 1.2 P1-3).
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			q.mu.Unlock()
+			return nil, false, os.ErrDeadlineExceeded
+		}
 		if q.count > 0 {
 			pkt := q.buf[q.head]
 			q.buf[q.head] = nil

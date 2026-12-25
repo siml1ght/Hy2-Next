@@ -53,6 +53,9 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	if o.client.closed.Load() {
 		return nil, ErrMuxClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if o.client.cfg.Mux {
 		var lastErr error
@@ -65,14 +68,21 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 			appConn, relayConn := halfClosePipe()
 			readyCh := make(chan error, 1)
 			go func() {
-				replied, rerr := sess.relay(relayConn, address, o.client.cfg.IOTimeout, func() error {
+				replied, rerr := sess.relayContext(ctx, relayConn, address, o.client.cfg.IOTimeout, func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					readyCh <- nil
 					return nil
 				})
 				if !replied {
 					readyCh <- rerr
 				}
-				_ = relayConn.Close()
+				if rerr != nil {
+					_ = relayConn.Abort(rerr)
+				} else {
+					_ = relayConn.Close()
+				}
 			}()
 			select {
 			case <-ctx.Done():
@@ -83,6 +93,9 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 					return appConn, nil
 				}
 				_ = appConn.Close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				lastErr = err
 				if !errors.Is(err, ErrMuxClosed) {
 					return nil, err
@@ -192,7 +205,13 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 		return nil, err
 	}
 	appConn, relayConn := net.Pipe()
-	// Decouple PacketConn lifetime from the caller's short dial/setup ctx.
+	// Decouple PacketConn lifetime from the caller's short dial/setup ctx,
+	// while still honoring ctx during StreamOpen negotiation (Wave 1.2 P1-2).
+	if err := ctx.Err(); err != nil {
+		_ = appConn.Close()
+		_ = relayConn.Close()
+		return nil, err
+	}
 	pctx, cancel := context.WithCancel(o.client.ctx)
 	pc := &outboundPacketConn{
 		ctx:     pctx,
@@ -203,7 +222,10 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 	}
 	readyCh := make(chan error, 1)
 	go func() {
-		replied, rerr := sess.relayWithDG(relayConn, udpAssocTarget, o.client.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error {
+		replied, rerr := sess.relayWithDGContext(ctx, relayConn, udpAssocTarget, o.client.cfg.IOTimeout, func(streamID uint32, dg *datagramMux, dgRing *udpRingQueue, touch func()) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			pc.dg = dg
 			pc.streamID = streamID
 			pc.touch = touch
@@ -238,7 +260,11 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 		if !replied {
 			readyCh <- rerr
 		}
-		_ = relayConn.Close()
+		if rerr != nil {
+			abortConn(relayConn)
+		} else {
+			_ = relayConn.Close()
+		}
 		_ = pc.Close()
 	}()
 
