@@ -27,8 +27,12 @@ const (
 	// Do not forcibly kill retired (churned/unhealthy) tunnels that still carry
 	// live streams (WebSocket, Discord, RDP/Jump, SSE). They already close as
 	// soon as the last active stream finishes (or immediately if empty).
+	// Bound how long a half-closed mux stream waits for the silent peer half
+	// before releasing its upstream socket FD and server target slot.
 	defaultRetireGrace time.Duration = 0
 )
+
+var defaultHalfCloseGrace = 15 * time.Second
 
 func abortConn(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
@@ -64,6 +68,7 @@ type muxStream struct {
 	readySet   atomic.Bool
 	aborted     atomic.Bool
 	idleExpired atomic.Bool
+	peerFin     atomic.Bool
 	activity    atomic.Int64
 	burstSmear bool
 	sentBytes  uint64
@@ -254,6 +259,14 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 					sentFIN = true
 					return
 				}
+				if s.peerFin.Load() {
+					if e := ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil)); e != nil {
+						s.transportClosed()
+					} else {
+						sentFIN = true
+					}
+					return
+				}
 				continue
 			}
 			if errors.Is(err, io.EOF) {
@@ -271,19 +284,41 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 
 	var received int64
 	var firstRecv time.Time
+	halfCloseGrace := defaultHalfCloseGrace
+	if timeout > 0 && timeout < halfCloseGrace {
+		halfCloseGrace = timeout
+	}
+	var sentCh <-chan struct{} = sent
+	sentClosed := false
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 drain:
 	for {
 		select {
+		case <-sentCh:
+			// Sender already exited (upstream EOF/RST or idle expiry). Only wait
+			// halfCloseGrace for the peer to finish sending or echo StreamClose,
+			// so half-closed streams never pin upstream FDs / target slots for 10m.
+			sentCh = nil
+			sentClosed = true
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(halfCloseGrace)
 		case data, ok := <-s.recvCh:
 			if s.aborted.Load() {
 				break drain
 			}
 			if !ok {
+				s.peerFin.Store(true)
 				if tc, ok := local.(interface{ CloseWrite() error }); ok {
 					if err := tc.CloseWrite(); err != nil {
 						s.reset(ac)
+					} else if !sentClosed {
+						_ = local.SetReadDeadline(time.Now().Add(halfCloseGrace))
 					}
 				} else {
 					s.transportGone.Store(true)
@@ -308,15 +343,19 @@ drain:
 			// Also bound the wait for a response after the local read half ended.
 			// Send a graceful FIN (StreamClose) rather than hard RST so clients
 			// like NekoBox do not log "forcibly closed" on ordinary idle tabs.
-			// Keep draining peer data until peer sends FIN or a second idle window
+			// Keep draining peer data until peer sends FIN or halfCloseGrace
 			// expires, avoiding StreamReset if the peer sends late data in flight.
-			if s.idle() >= timeout {
-				if !s.idleExpired.Swap(true) {
+			waitWindow := timeout
+			if sentClosed || s.idleExpired.Load() {
+				waitWindow = halfCloseGrace
+			}
+			if s.idle() >= waitWindow {
+				if !sentClosed && !s.idleExpired.Swap(true) {
 					_ = ac.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(s.id, nil))
 					_ = local.SetReadDeadline(time.Now())
-					// Keep local write-half open until peer FIN or second idle
-					// timeout so late in-flight peer data can be delivered cleanly.
-					timer.Reset(timeout)
+					// Keep local write-half open until peer FIN or halfCloseGrace
+					// so late in-flight peer data can be delivered cleanly.
+					timer.Reset(halfCloseGrace)
 					continue
 				}
 				if tc, ok := local.(interface{ CloseWrite() error }); ok {
@@ -326,7 +365,7 @@ drain:
 				}
 				break drain
 			}
-			timer.Reset(timeout)
+			timer.Reset(waitWindow)
 		}
 	}
 	<-sent
