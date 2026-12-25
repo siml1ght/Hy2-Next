@@ -96,7 +96,11 @@ func main() {
 
 	var desync hynext.PacketDesync
 	if *tlsDesync {
-		desync = hynext.NewClientHelloSplitter()
+		if strings.EqualFold(strings.TrimSpace(*tlsFP), "go") {
+			log.Printf("hynext-client: disabling -tls-desync because -tls-fp=go uses stdlib TLS")
+		} else {
+			desync = hynext.NewClientHelloSplitter()
+		}
 	}
 	tcpDial := func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 		if *useTLS {

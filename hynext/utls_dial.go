@@ -37,7 +37,7 @@ func SelectClientHelloID(fingerprint string) (utls.ClientHelloID, string, error)
 	case "firefox":
 		return utls.HelloFirefox_Auto, "firefox", nil
 	default:
-		return utls.ClientHelloID{}, "", fmt.Errorf("hynext: unsupported tls fingerprint %q (use auto, chrome, firefox, or go)", fingerprint)
+		return utls.ClientHelloID{}, "", fmt.Errorf("hynext: unsupported tls fingerprint %q (use auto, chrome, or firefox)", fingerprint)
 	}
 }
 
@@ -108,13 +108,9 @@ func DialUTLS13WithDesyncContext(ctx context.Context, addr, serverName string, i
 	}
 	uCfg.MinVersion = utls.VersionTLS13
 	// Preserve the browser's genuine SupportedVersionsExtension (including GREASE
-	// and TLS 1.2 offer) so JA4 matches real Chrome/Firefox; TLS 1.3 is strictly
-	// enforced after the handshake completes below.
-	for _, ext := range uConn.Extensions {
-		if e, ok := ext.(*utls.ALPNExtension); ok {
-			e.AlpnProtocols = []string{"http/1.1"}
-		}
-	}
+	// and TLS 1.2 offer) and ALPNExtension (["h2", "http/1.1"]) so JA4 matches
+	// real Chrome/Firefox; TLS 1.3 is strictly enforced after the handshake
+	// completes below, and ALPN negotiates "http/1.1" against ServerTLSConfig.
 	if err := uConn.Handshake(); err != nil {
 		_ = rawConn.Close()
 		return nil, err

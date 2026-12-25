@@ -39,13 +39,15 @@ type peekTLSListener struct {
 	peekTimeout time.Duration
 	decoyFn     func(net.Conn)
 
-	decoySem chan struct{}
-	outCh    chan net.Conn
-	mu       sync.Mutex
-	pending  *list.List
-	fatalErr error
-	doneCh   chan struct{}
-	once     sync.Once
+	decoySem    chan struct{}
+	tlsQueueSem chan struct{}
+	outCh       chan net.Conn
+	mu          sync.Mutex
+	closed      bool
+	pending     *list.List
+	fatalErr    error
+	doneCh      chan struct{}
+	once        sync.Once
 }
 
 func newPeekTLSListener(ln net.Listener, tlsCfg *tls.Config, hsTimeout time.Duration, decoyFn func(net.Conn)) net.Listener {
@@ -62,6 +64,7 @@ func newPeekTLSListener(ln net.Listener, tlsCfg *tls.Config, hsTimeout time.Dura
 		peekTimeout: peekTimeout,
 		decoyFn:     decoyFn,
 		decoySem:    make(chan struct{}, defaultMaxActiveDecoys),
+		tlsQueueSem: make(chan struct{}, defaultMaxPendingPeeks),
 		outCh:       make(chan net.Conn, 64),
 		pending:     list.New(),
 		doneCh:      make(chan struct{}),
@@ -73,6 +76,11 @@ func newPeekTLSListener(ln net.Listener, tlsCfg *tls.Config, hsTimeout time.Dura
 func (l *peekTLSListener) trackPending(raw net.Conn) *list.Element {
 	var evicted net.Conn
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = raw.Close()
+		return nil
+	}
 	if l.pending.Len() >= defaultMaxPendingPeeks {
 		if front := l.pending.Front(); front != nil {
 			evicted = front.Value.(net.Conn)
@@ -88,6 +96,9 @@ func (l *peekTLSListener) trackPending(raw net.Conn) *list.Element {
 }
 
 func (l *peekTLSListener) untrackPending(elem *list.Element) {
+	if elem == nil {
+		return
+	}
 	l.mu.Lock()
 	l.pending.Remove(elem)
 	l.mu.Unlock()
@@ -113,6 +124,9 @@ func (l *peekTLSListener) acceptLoop() {
 			return
 		}
 		elem := l.trackPending(raw)
+		if elem == nil {
+			continue
+		}
 		go l.handleRaw(raw, elem)
 	}
 }
@@ -131,6 +145,12 @@ func (l *peekTLSListener) handleRaw(raw net.Conn, elem *list.Element) {
 	pc := &peekPrefixConn{Conn: raw, prefix: first[:n]}
 	if first[0] != 0x16 {
 		select {
+		case <-l.doneCh:
+			_ = pc.Close()
+			return
+		default:
+		}
+		select {
 		case l.decoySem <- struct{}{}:
 			defer func() {
 				<-l.decoySem
@@ -140,6 +160,13 @@ func (l *peekTLSListener) handleRaw(raw net.Conn, elem *list.Element) {
 		default:
 			_ = pc.Close()
 		}
+		return
+	}
+	select {
+	case l.tlsQueueSem <- struct{}{}:
+		defer func() { <-l.tlsQueueSem }()
+	default:
+		_ = pc.Close()
 		return
 	}
 	tlsConn := tls.Server(pc, l.tlsCfg)
@@ -175,11 +202,12 @@ func (l *peekTLSListener) Close() error {
 		close(l.doneCh)
 		err = l.Listener.Close()
 		l.mu.Lock()
+		l.closed = true
 		var toClose []net.Conn
-		for e := l.pending.Front(); e != nil; e = e.Next() {
-			toClose = append(toClose, e.Value.(net.Conn))
+		for front := l.pending.Front(); front != nil; front = l.pending.Front() {
+			toClose = append(toClose, front.Value.(net.Conn))
+			l.pending.Remove(front)
 		}
-		l.pending.Init()
 		l.mu.Unlock()
 		for _, c := range toClose {
 			_ = c.Close()

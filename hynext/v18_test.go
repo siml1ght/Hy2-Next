@@ -3,9 +3,12 @@ package hynext
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +43,68 @@ func TestHTTPAssetTransportRoundTrip(t *testing.T) {
 	n, err := conn.Read(got)
 	if err != nil || !bytes.Equal(got[:n], append([]byte("ASSET:"), want...)) {
 		t.Fatalf("unexpected HTTP asset echo: %q err=%v", got[:n], err)
+	}
+}
+
+func TestHTTPAssetServerRejectsGETFloodAndHandlesClosedSessionWithoutSpin(t *testing.T) {
+	srv := NewHTTPAssetServer("/assets/chunk-", func(rwc io.ReadWriteCloser) {
+		_ = rwc.Close()
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. GET-only requests for unknown sessions must return 410 and allocate 0 sessions.
+	for range 5 {
+		resp, err := ts.Client().Get(ts.URL + "/assets/chunk-deadbeef1234.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusGone {
+			t.Fatalf("expected 410 Gone for unknown GET session, got %d", resp.StatusCode)
+		}
+	}
+	srv.mu.Lock()
+	count := len(srv.sess)
+	srv.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 sessions created by GET flood, got %d", count)
+	}
+
+	// 2. Closed server handler returns io.EOF cleanly without spinning on 204.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := DialHTTPAsset(ctx, HTTPAssetConfig{BaseURL: ts.URL + "/", Client: ts.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("trigger")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	_, err = conn.Read(buf)
+	if err != io.EOF {
+		t.Fatalf("expected io.EOF when server handler closes immediately, got %v", err)
+	}
+
+	// 3. Verify net.Conn read deadline works.
+	srvSlow := NewHTTPAssetServer("/assets/chunk-", func(rwc io.ReadWriteCloser) {
+		defer rwc.Close()
+		time.Sleep(time.Second)
+	})
+	tsSlow := httptest.NewServer(srvSlow)
+	defer tsSlow.Close()
+	c2, err := DialHTTPAsset(ctx, HTTPAssetConfig{BaseURL: tsSlow.URL, Client: tsSlow.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_, _ = c2.Write([]byte("x"))
+	_ = c2.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	_, err = c2.Read(buf)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
 	}
 }
 

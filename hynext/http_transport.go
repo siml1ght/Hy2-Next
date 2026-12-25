@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,15 +20,19 @@ import (
 const (
 	defaultHTTPAssetPrefix = "/assets/chunk-"
 	httpAssetMaxChunk      = 64 * 1024
+	maxHTTPAssetSessions   = 128
+	httpAssetSessionTTL    = 2 * time.Minute
+	httpAssetPollTimeout   = 15 * time.Second
 )
 
-// HTTPAssetConfig configures the optional 3rd HTTP/asset-like fallback transport.
-// Traffic uses ordinary GET/POST requests to static-looking asset URLs with
-// application/octet-stream bodies and no custom x-padding headers.
+// HTTPAssetConfig configures the optional experimental 3rd HTTP/asset-like
+// fallback transport. Traffic uses ordinary GET/POST requests to static-looking
+// asset URLs with application/octet-stream bodies and no custom x-padding headers.
 type HTTPAssetConfig struct {
-	BaseURL string // e.g. "https://assets.example.com"
-	Prefix  string // defaults to "/assets/chunk-"
-	Client  *http.Client
+	BaseURL   string // e.g. "https://assets.example.com"
+	Prefix    string // defaults to "/assets/chunk-"
+	Client    *http.Client
+	AuthToken string // optional shared token sent as Cookie: sid_tok=<token>
 }
 
 type httpAssetSession struct {
@@ -52,25 +60,52 @@ func (s *httpAssetSession) close() {
 	})
 }
 
-// HTTPAssetServer terminates HTTP/asset-like fallback sessions and passes each
-// logical session into a user-supplied handler (e.g. ProxyServer.HandleConn).
+// HTTPAssetServer terminates experimental HTTP/asset-like fallback sessions and
+// passes each logical session into a user-supplied handler (as a net.Conn).
 type HTTPAssetServer struct {
-	prefix  string
-	mu      sync.Mutex
-	sess    map[string]*httpAssetSession
-	handler func(io.ReadWriteCloser)
+	prefix      string
+	maxSessions int
+	ttl         time.Duration
+	authToken   string
+	mu          sync.Mutex
+	sess        map[string]*httpAssetSession
+	handler     func(io.ReadWriteCloser)
 }
 
-// NewHTTPAssetServer creates an HTTPAssetServer serving under prefix.
+// NewHTTPAssetServer creates an HTTPAssetServer serving under prefix with
+// bounded session count and idle TTL eviction.
 func NewHTTPAssetServer(prefix string, handler func(io.ReadWriteCloser)) *HTTPAssetServer {
 	if prefix == "" {
 		prefix = defaultHTTPAssetPrefix
 	}
 	return &HTTPAssetServer{
-		prefix:  prefix,
-		sess:    make(map[string]*httpAssetSession),
-		handler: handler,
+		prefix:      prefix,
+		maxSessions: maxHTTPAssetSessions,
+		ttl:         httpAssetSessionTTL,
+		sess:        make(map[string]*httpAssetSession),
+		handler:     handler,
 	}
+}
+
+// SetAuthToken enables optional constant-time Cookie auth token verification.
+func (s *HTTPAssetServer) SetAuthToken(token string) {
+	s.mu.Lock()
+	s.authToken = token
+	s.mu.Unlock()
+}
+
+func (s *HTTPAssetServer) checkAuth(r *http.Request) bool {
+	s.mu.Lock()
+	tok := s.authToken
+	s.mu.Unlock()
+	if tok == "" {
+		return true
+	}
+	c, err := r.Cookie("sid_tok")
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(tok)) == 1
 }
 
 func (s *HTTPAssetServer) sessionID(path string) (string, bool) {
@@ -87,12 +122,42 @@ func (s *HTTPAssetServer) sessionID(path string) (string, bool) {
 	return id, true
 }
 
-func (s *HTTPAssetServer) getOrCreate(id string) *httpAssetSession {
+func (s *HTTPAssetServer) evictExpiredLocked(now time.Time) {
+	if s.ttl <= 0 {
+		return
+	}
+	for id, sess := range s.sess {
+		if now.Sub(sess.lastActive) > s.ttl {
+			sess.close()
+			delete(s.sess, id)
+		}
+	}
+}
+
+func (s *HTTPAssetServer) get(id string) *httpAssetSession {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.evictExpiredLocked(now)
+	existing, ok := s.sess[id]
+	if !ok {
+		return nil
+	}
+	existing.lastActive = now
+	return existing
+}
+
+func (s *HTTPAssetServer) getOrCreate(id string) *httpAssetSession {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evictExpiredLocked(now)
 	if existing, ok := s.sess[id]; ok {
-		existing.lastActive = time.Now()
+		existing.lastActive = now
 		return existing
+	}
+	if s.maxSessions > 0 && len(s.sess) >= s.maxSessions {
+		return nil
 	}
 	sess := newHTTPAssetSession(id)
 	s.sess[id] = sess
@@ -106,19 +171,28 @@ func (s *HTTPAssetServer) getOrCreate(id string) *httpAssetSession {
 }
 
 // ServeHTTP handles ordinary GET (downlink poll) and POST (uplink chunk) asset
-// requests without custom VPN headers or x-padding signatures.
+// requests without custom VPN headers or x-padding signatures. Only POST may
+// allocate a new session, preventing GET-only probe floods.
 func (s *HTTPAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.sessionID(r.URL.Path)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	sess := s.getOrCreate(id)
+	if !s.checkAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodPost:
 		data, err := io.ReadAll(io.LimitReader(r.Body, httpAssetMaxChunk+1))
 		if err != nil || len(data) > httpAssetMaxChunk {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		sess := s.getOrCreate(id)
+		if sess == nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if len(data) > 0 {
@@ -133,14 +207,22 @@ func (s *HTTPAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet:
+		sess := s.get(id)
+		if sess == nil {
+			w.WriteHeader(http.StatusGone)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
+		timer := time.NewTimer(httpAssetPollTimeout)
+		defer timer.Stop()
 		select {
 		case chunk := <-sess.toClient:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(chunk)
 		case <-sess.done:
-			// Always drain any already-buffered response chunk before signaling EOF.
+			// Drain buffered response chunks one at a time; delete and return
+			// 410 Gone only after the downlink buffer is completely empty.
 			select {
 			case chunk := <-sess.toClient:
 				w.WriteHeader(http.StatusOK)
@@ -149,29 +231,34 @@ func (s *HTTPAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.mu.Lock()
 				delete(s.sess, id)
 				s.mu.Unlock()
-				w.WriteHeader(http.StatusNoContent)
+				w.WriteHeader(http.StatusGone)
 			}
 		case <-r.Context().Done():
 			return
-		case <-time.After(15 * time.Second):
+		case <-timer.C:
 			w.WriteHeader(http.StatusNoContent)
 		}
 	case http.MethodDelete:
-		sess.close()
-		s.mu.Lock()
-		delete(s.sess, id)
-		s.mu.Unlock()
+		sess := s.get(id)
+		if sess != nil {
+			sess.close()
+			s.mu.Lock()
+			delete(s.sess, id)
+			s.mu.Unlock()
+		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-// DialHTTPAsset opens a full-duplex session over ordinary HTTP GET/POST asset requests.
-func DialHTTPAsset(ctx context.Context, cfg HTTPAssetConfig) (io.ReadWriteCloser, error) {
+// DialHTTPAsset opens a full-duplex net.Conn session over ordinary HTTP
+// GET/POST asset requests.
+func DialHTTPAsset(ctx context.Context, cfg HTTPAssetConfig) (net.Conn, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("hynext: empty HTTPAsset BaseURL")
 	}
+	base := strings.TrimRight(cfg.BaseURL, "/")
 	prefix := cfg.Prefix
 	if prefix == "" {
 		prefix = defaultHTTPAssetPrefix
@@ -184,27 +271,36 @@ func DialHTTPAsset(ctx context.Context, cfg HTTPAssetConfig) (io.ReadWriteCloser
 	if _, err := io.ReadFull(rand.Reader, idBytes[:]); err != nil {
 		return nil, err
 	}
-	endpoint := fmt.Sprintf("%s%s%s.bin", cfg.BaseURL, prefix, hex.EncodeToString(idBytes[:]))
+	endpoint := fmt.Sprintf("%s%s%s.bin", base, prefix, hex.EncodeToString(idBytes[:]))
 
 	dctx, cancel := context.WithCancel(ctx)
-	c := &httpAssetClient{
-		ctx:      dctx,
-		cancel:   cancel,
-		client:   client,
-		endpoint: endpoint,
-	}
-	return c, nil
+	return &httpAssetClient{
+		ctx:       dctx,
+		cancel:    cancel,
+		client:    client,
+		endpoint:  endpoint,
+		authToken: cfg.AuthToken,
+	}, nil
 }
 
 type httpAssetClient struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	client   *http.Client
-	endpoint string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	client    *http.Client
+	endpoint  string
+	authToken string
 
-	mu     sync.Mutex
-	unread []byte
-	closed bool
+	mu        sync.Mutex
+	unread    []byte
+	closed    bool
+	rDeadline time.Time
+	wDeadline time.Time
+}
+
+func (c *httpAssetClient) attachAuth(req *http.Request) {
+	if c.authToken != "" {
+		req.AddCookie(&http.Cookie{Name: "sid_tok", Value: c.authToken})
+	}
 }
 
 func (c *httpAssetClient) Read(p []byte) (int, error) {
@@ -216,33 +312,88 @@ func (c *httpAssetClient) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	closed := c.closed
+	dl := c.rDeadline
 	c.mu.Unlock()
 	if closed {
 		return 0, io.EOF
 	}
+	if !dl.IsZero() && !time.Now().Before(dl) {
+		return 0, os.ErrDeadlineExceeded
+	}
+
+	backoff := 25 * time.Millisecond
 	for {
-		req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.endpoint, nil)
+		rctx := c.ctx
+		var rcancel context.CancelFunc
+		if !dl.IsZero() {
+			rctx, rcancel = context.WithDeadline(c.ctx, dl)
+		}
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, c.endpoint, nil)
 		if err != nil {
+			if rcancel != nil {
+				rcancel()
+			}
 			return 0, err
 		}
+		c.attachAuth(req)
 		resp, err := c.client.Do(req)
 		if err != nil {
+			if rcancel != nil {
+				rcancel()
+			}
+			if !dl.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+				return 0, os.ErrDeadlineExceeded
+			}
 			return 0, err
 		}
-		body, rerr := io.ReadAll(resp.Body)
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, httpAssetMaxChunk+1))
 		_ = resp.Body.Close()
+		if rcancel != nil {
+			rcancel()
+		}
 		if rerr != nil {
 			return 0, rerr
+		}
+		if len(body) > httpAssetMaxChunk {
+			return 0, errors.New("hynext: http asset chunk exceeds maximum size")
+		}
+		if resp.StatusCode == http.StatusGone {
+			return 0, io.EOF
 		}
 		if resp.StatusCode == http.StatusNoContent {
 			if c.ctx.Err() != nil {
 				return 0, io.EOF
 			}
-			continue
+			wait := backoff
+			if backoff < 200*time.Millisecond {
+				backoff = min(backoff*2, 200*time.Millisecond)
+			}
+			t := time.NewTimer(wait)
+			if !dl.IsZero() {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					t.Stop()
+					return 0, os.ErrDeadlineExceeded
+				}
+				if rem < wait {
+					t.Reset(rem)
+				}
+			}
+			select {
+			case <-t.C:
+				if !dl.IsZero() && !time.Now().Before(dl) {
+					return 0, os.ErrDeadlineExceeded
+				}
+				continue
+			case <-c.ctx.Done():
+				t.Stop()
+				return 0, io.EOF
+			}
 		}
 		if resp.StatusCode != http.StatusOK {
 			return 0, fmt.Errorf("hynext: http asset read status %d", resp.StatusCode)
 		}
+		backoff = 25 * time.Millisecond
 		if len(body) == 0 {
 			continue
 		}
@@ -257,19 +408,47 @@ func (c *httpAssetClient) Read(p []byte) (int, error) {
 }
 
 func (c *httpAssetClient) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	dl := c.wDeadline
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	if !dl.IsZero() && !time.Now().Before(dl) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	total := 0
 	for len(p) > 0 {
+		wctx := c.ctx
+		var wcancel context.CancelFunc
+		if !dl.IsZero() {
+			wctx, wcancel = context.WithDeadline(c.ctx, dl)
+		}
 		chunkLen := min(len(p), httpAssetMaxChunk)
-		req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.endpoint, bytes.NewReader(p[:chunkLen]))
+		req, err := http.NewRequestWithContext(wctx, http.MethodPost, c.endpoint, bytes.NewReader(p[:chunkLen]))
 		if err != nil {
+			if wcancel != nil {
+				wcancel()
+			}
 			return total, err
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
+		c.attachAuth(req)
 		resp, err := c.client.Do(req)
+		if wcancel != nil {
+			wcancel()
+		}
 		if err != nil {
+			if !dl.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+				return total, os.ErrDeadlineExceeded
+			}
 			return total, err
 		}
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusGone {
+			return total, io.ErrClosedPipe
+		}
 		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 			return total, fmt.Errorf("hynext: http asset write status %d", resp.StatusCode)
 		}
@@ -288,8 +467,11 @@ func (c *httpAssetClient) Close() error {
 	c.closed = true
 	c.mu.Unlock()
 	c.cancel()
-	req, err := http.NewRequest(http.MethodDelete, c.endpoint, nil)
+	dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer dcancel()
+	req, err := http.NewRequestWithContext(dctx, http.MethodDelete, c.endpoint, nil)
 	if err == nil {
+		c.attachAuth(req)
 		resp, derr := c.client.Do(req)
 		if derr == nil {
 			_ = resp.Body.Close()
@@ -298,38 +480,106 @@ func (c *httpAssetClient) Close() error {
 	return nil
 }
 
+func (c *httpAssetClient) LocalAddr() net.Addr  { return dummyAddr("http-asset-local") }
+func (c *httpAssetClient) RemoteAddr() net.Addr { return dummyAddr(c.endpoint) }
+
+func (c *httpAssetClient) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.rDeadline = t
+	c.wDeadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *httpAssetClient) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.rDeadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *httpAssetClient) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.wDeadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+type dummyAddr string
+
+func (a dummyAddr) Network() string { return "http-asset" }
+func (a dummyAddr) String() string  { return string(a) }
+
 type chanRWC struct {
-	in      <-chan []byte
-	out     chan<- []byte
-	done    <-chan struct{}
-	onClose func()
-	unread  []byte
+	in        <-chan []byte
+	out       chan<- []byte
+	done      <-chan struct{}
+	onClose   func()
+	mu        sync.Mutex
+	unread    []byte
+	rDeadline time.Time
+	wDeadline time.Time
 }
 
 func (r *chanRWC) Read(p []byte) (int, error) {
+	r.mu.Lock()
 	if len(r.unread) > 0 {
 		n := copy(p, r.unread)
 		r.unread = r.unread[n:]
+		r.mu.Unlock()
 		return n, nil
+	}
+	dl := r.rDeadline
+	r.mu.Unlock()
+
+	var timerC <-chan time.Time
+	if !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		t := time.NewTimer(rem)
+		defer t.Stop()
+		timerC = t.C
 	}
 	select {
 	case chunk := <-r.in:
 		n := copy(p, chunk)
 		if n < len(chunk) {
+			r.mu.Lock()
 			r.unread = chunk[n:]
+			r.mu.Unlock()
 		}
 		return n, nil
+	case <-timerC:
+		return 0, os.ErrDeadlineExceeded
 	case <-r.done:
 		return 0, io.EOF
 	}
 }
 
 func (r *chanRWC) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	dl := r.wDeadline
+	r.mu.Unlock()
+
+	var timerC <-chan time.Time
+	if !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		t := time.NewTimer(rem)
+		defer t.Stop()
+		timerC = t.C
+	}
 	cp := make([]byte, len(p))
 	copy(cp, p)
 	select {
 	case r.out <- cp:
 		return len(p), nil
+	case <-timerC:
+		return 0, os.ErrDeadlineExceeded
 	case <-r.done:
 		return 0, io.ErrClosedPipe
 	}
@@ -339,5 +589,30 @@ func (r *chanRWC) Close() error {
 	if r.onClose != nil {
 		r.onClose()
 	}
+	return nil
+}
+
+func (r *chanRWC) LocalAddr() net.Addr  { return dummyAddr("http-asset-srv") }
+func (r *chanRWC) RemoteAddr() net.Addr { return dummyAddr("http-asset-cli") }
+
+func (r *chanRWC) SetDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.rDeadline = t
+	r.wDeadline = t
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *chanRWC) SetReadDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.rDeadline = t
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *chanRWC) SetWriteDeadline(t time.Time) error {
+	r.mu.Lock()
+	r.wDeadline = t
+	r.mu.Unlock()
 	return nil
 }

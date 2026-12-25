@@ -23,7 +23,7 @@ const (
 	obfsMaxPacketBytes = 1420 // stay below 1500B Ethernet MTU to avoid fragmentation
 	obfsDefaultBufSize = 4096
 
-	stunPrefixSize = 8 // type(2) + length(2) + RFC 5389 magic cookie(4)
+	stunHeaderSize = 20 // RFC 5389 §6: type(2) + length(2) + magic cookie(4) + transaction ID(12)
 )
 
 // ObfsMode selects the outer UDP wire framing used by ObfsPacketConn v2.
@@ -32,12 +32,20 @@ type ObfsMode string
 const (
 	// ObfsModeRaw sends pure AES-256-CTR ciphertext with 16B IV (default, v0.15+ compat).
 	ObfsModeRaw ObfsMode = "raw"
-	// ObfsModeSTUN prepends an 8-byte RFC 5389 STUN-like prefix before the IV
-	// so byte 0..7 resembles WebRTC/STUN traffic instead of white noise.
+	// ObfsModeSTUN prepends a 20-byte RFC 5389 STUN header (type, 4-byte-aligned
+	// length, magic cookie, random 12-byte transaction ID) before the IV so
+	// outer UDP packets resemble WebRTC/STUN traffic instead of white noise.
 	ObfsModeSTUN ObfsMode = "stun"
 )
 
-var stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
+var (
+	stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
+	stunMsgTypes    = [3]uint16{0x0001, 0x0011, 0x0101}
+)
+
+func isValidSTUNMsgType(t uint16) bool {
+	return t == 0x0001 || t == 0x0011 || t == 0x0101
+}
 
 var defaultObfsSTUN atomic.Bool
 
@@ -84,7 +92,7 @@ type ObfsPacketConn struct {
 	hopPort      atomic.Int32
 	hopCount     atomic.Uint64
 	hopMu        sync.Mutex
-	hopCanonical *net.UDPAddr
+	hopCanonical atomic.Pointer[net.UDPAddr]
 }
 
 // SetPortHop enables transparent in-session UDP destination port hopping across
@@ -132,18 +140,11 @@ func (o *ObfsPacketConn) hopWriteAddr(addr net.Addr) net.Addr {
 			o.hopNextNano.Store(time.Now().Add(cryptoRandDuration(o.hopMin, o.hopMax)).UnixNano())
 			o.hopCount.Add(1)
 		}
-		if o.hopCanonical == nil {
-			cp := *ua
-			o.hopCanonical = &cp
-		}
 		o.hopMu.Unlock()
-	} else {
-		o.hopMu.Lock()
-		if o.hopCanonical == nil {
-			cp := *ua
-			o.hopCanonical = &cp
-		}
-		o.hopMu.Unlock()
+	}
+	if o.hopCanonical.Load() == nil {
+		cp := *ua
+		o.hopCanonical.CompareAndSwap(nil, &cp)
 	}
 	p := int(o.hopPort.Load())
 	if p < 1 || p > 65535 || p == ua.Port {
@@ -158,10 +159,7 @@ func (o *ObfsPacketConn) restoreCanonicalAddr(addr net.Addr) net.Addr {
 	if !o.hopEnabled.Load() {
 		return addr
 	}
-	o.hopMu.Lock()
-	canon := o.hopCanonical
-	o.hopMu.Unlock()
-	if canon != nil {
+	if canon := o.hopCanonical.Load(); canon != nil {
 		return canon
 	}
 	return addr
@@ -184,7 +182,7 @@ func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
 	return o
 }
 
-// SetMode selects ObfsModeRaw (default) or ObfsModeSTUN (8B STUN-like prefix).
+// SetMode selects ObfsModeRaw (default) or ObfsModeSTUN (20B RFC 5389 STUN header).
 func (o *ObfsPacketConn) SetMode(mode ObfsMode) {
 	o.stunMode.Store(mode == ObfsModeSTUN)
 }
@@ -243,13 +241,28 @@ func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	prefixLen := 0
 	if o.stunMode.Load() {
-		prefixLen = stunPrefixSize
+		prefixLen = stunHeaderSize
 	}
 	padLen := 0
+	limit := 0
 	maxRoom := obfsMaxPacketBytes - (prefixLen + ObfsSaltSize + obfsPadLenSize + len(p))
 	if maxRoom > 0 {
-		limit := min(obfsMaxRandomPad, maxRoom)
+		limit = min(obfsMaxRandomPad, maxRoom)
 		padLen = cryptoRandInt(0, limit)
+	}
+	if prefixLen == stunHeaderSize {
+		// RFC 5389 §6: Message Length MUST be a multiple of 4 bytes.
+		bodyLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+		if rem := bodyLen % 4; rem != 0 {
+			add := 4 - rem
+			if padLen+add <= limit {
+				padLen += add
+			} else if padLen >= rem {
+				padLen -= rem
+			} else {
+				padLen += add
+			}
+		}
 	}
 	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + padLen
 	var out []byte
@@ -262,17 +275,16 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		out = make([]byte, need)
 	}
 	encStart := 0
-	if prefixLen == stunPrefixSize {
-		// Alternate Binding Request (0x0001) / Indication (0x0011) header + length + cookie.
-		out[0] = 0x00
-		if len(p)%2 == 0 {
-			out[1] = 0x01
-		} else {
-			out[1] = 0x11
-		}
+	if prefixLen == stunHeaderSize {
+		// Valid 20-byte RFC 5389 STUN header with random type and transaction ID.
+		msgType := stunMsgTypes[cryptoRandInt(0, len(stunMsgTypes)-1)]
+		binary.BigEndian.PutUint16(out[0:2], msgType)
 		binary.BigEndian.PutUint16(out[2:4], uint16(ObfsSaltSize+obfsPadLenSize+len(p)+padLen))
 		copy(out[4:8], stunMagicCookie[:])
-		encStart = stunPrefixSize
+		if _, err := io.ReadFull(rand.Reader, out[8:20]); err != nil {
+			return 0, err
+		}
+		encStart = stunHeaderSize
 	}
 	if _, err := io.ReadFull(rand.Reader, out[encStart:encStart+ObfsSaltSize]); err != nil {
 		return 0, err
@@ -297,9 +309,10 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	prefixLen := 0
 	if o.stunMode.Load() {
-		prefixLen = stunPrefixSize
+		prefixLen = stunHeaderSize
 	}
-	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad
+	// Account for up to +3B alignment padding on maximal STUN packets.
+	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad + 4
 	var buf []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -319,14 +332,17 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue
 		}
 		encStart := 0
-		if prefixLen == stunPrefixSize {
-			if buf[0] != 0x00 || (buf[1] != 0x01 && buf[1] != 0x11) ||
+		if prefixLen == stunHeaderSize {
+			msgType := binary.BigEndian.Uint16(buf[0:2])
+			msgLen := binary.BigEndian.Uint16(buf[2:4])
+			if !isValidSTUNMsgType(msgType) ||
 				buf[4] != stunMagicCookie[0] || buf[5] != stunMagicCookie[1] ||
-				buf[6] != stunMagicCookie[2] || buf[7] != stunMagicCookie[3] {
+				buf[6] != stunMagicCookie[2] || buf[7] != stunMagicCookie[3] ||
+				msgLen%4 != 0 || int(msgLen) != n-stunHeaderSize {
 				o.droppedProbes.Add(1)
 				continue
 			}
-			encStart = stunPrefixSize
+			encStart = stunHeaderSize
 		}
 		body := buf[encStart+ObfsSaltSize : n]
 		o.xorStream(body, body, buf[encStart:encStart+ObfsSaltSize])

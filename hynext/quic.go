@@ -133,14 +133,18 @@ func (q *quicStreamConn) Close() error {
 			q.stream.CancelWrite(0)
 		}
 		if q.closeAll {
-			// Give queued stream FIN / FrameTypeClose a brief window to flush.
+			// Give queued stream FIN / FrameTypeClose a brief window to flush
+			// before closing both the QUIC connection and underlying transport.
 			conn := q.conn
+			onClose := q.onClose
 			go func() {
 				time.Sleep(20 * time.Millisecond)
 				_ = conn.CloseWithError(0, "")
+				if onClose != nil {
+					onClose()
+				}
 			}()
-		}
-		if q.onClose != nil {
+		} else if q.onClose != nil {
 			q.onClose()
 		}
 	})

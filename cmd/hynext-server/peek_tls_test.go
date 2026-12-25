@@ -103,3 +103,42 @@ func TestPeekTLSListenerEvictsOldestWhenCapReached(t *testing.T) {
 		t.Fatalf("saturated pending pool stalled new client for %v", elapsed)
 	}
 }
+
+func TestPeekTLSListenerCloseWithPendingClients(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg, err := hynext.ServerTLSConfig("", "", "example.com")
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	pl := newPeekTLSListener(raw, tlsCfg, 5*time.Second, nil).(*peekTLSListener)
+
+	var clients []net.Conn
+	for range 8 {
+		c, err := net.Dial("tcp", raw.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, c)
+	}
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if err := pl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	pl.mu.Lock()
+	pendingLen := pl.pending.Len()
+	pl.mu.Unlock()
+	if pendingLen != 0 {
+		t.Fatalf("expected pending list length 0 after Close, got %d", pendingLen)
+	}
+}

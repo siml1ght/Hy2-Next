@@ -2,6 +2,7 @@ package hynext
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,12 +48,24 @@ func TestObfsSTUNModeRoundTripAndRejectsGarbage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n < stunPrefixSize+ObfsSaltSize || wire[0] != 0x00 || !bytes.Equal(wire[4:8], stunMagicCookie[:]) {
-		t.Fatalf("expected RFC 5389 STUN prefix on wire, got %x", wire[:min(8, n)])
+	if n < stunHeaderSize+ObfsSaltSize || !isValidSTUNMsgType(binary.BigEndian.Uint16(wire[0:2])) || !bytes.Equal(wire[4:8], stunMagicCookie[:]) {
+		t.Fatalf("expected RFC 5389 STUN 20B header on wire, got %x", wire[:min(20, n)])
+	}
+	msgLen := binary.BigEndian.Uint16(wire[2:4])
+	if msgLen%4 != 0 || int(msgLen) != n-stunHeaderSize {
+		t.Fatalf("invalid STUN message length: msgLen=%d packetLen=%d", msgLen, n)
+	}
+	if bytes.Equal(wire[8:20], make([]byte, 12)) {
+		t.Fatalf("expected non-zero STUN transaction ID")
 	}
 
-	// Non-STUN garbage must be silently dropped; valid STUN-wrapped QUIC passes.
+	// Non-STUN garbage AND malformed STUN (length not multiple of 4 / wrong length) must be dropped.
 	_, _ = cliRaw.WriteTo(bytes.Repeat([]byte{0xAA}, 48), srvRaw.LocalAddr())
+	badSTUN := make([]byte, stunHeaderSize+ObfsSaltSize+17)
+	binary.BigEndian.PutUint16(badSTUN[0:2], 0x0001)
+	binary.BigEndian.PutUint16(badSTUN[2:4], 17) // neither %4==0 nor matching body length
+	copy(badSTUN[4:8], stunMagicCookie[:])
+	_, _ = cliRaw.WriteTo(badSTUN, srvRaw.LocalAddr())
 	if _, err := obfsCli.WriteTo(pkt, srvRaw.LocalAddr()); err != nil {
 		t.Fatal(err)
 	}
@@ -62,8 +75,8 @@ func TestObfsSTUNModeRoundTripAndRejectsGarbage(t *testing.T) {
 	if err != nil || !bytes.Equal(out[:rn], pkt) {
 		t.Fatalf("STUN round-trip failed: rn=%d err=%v", rn, err)
 	}
-	if obfsSrv.DroppedProbes() < 1 {
-		t.Fatalf("expected non-STUN garbage to be dropped")
+	if obfsSrv.DroppedProbes() < 2 {
+		t.Fatalf("expected garbage and malformed STUN packets to be dropped, got %d", obfsSrv.DroppedProbes())
 	}
 }
 

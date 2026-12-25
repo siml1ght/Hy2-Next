@@ -15,7 +15,7 @@ import (
 // local SOCKS5 loopback hop.
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-	ListenPacket(ctx context.Context) (net.PacketConn, error)
+	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
 	Close() error
 }
 
@@ -108,6 +108,28 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	}
 	attachHopper(ac, o.client.cfg.HopProfiles, o.client.cfg.HopDuration, o.client.cfg.HopBytes)
 	ac.SetAdaptive(true)
+	if o.client.cfg.SendHello {
+		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ProtocolVersion, DefaultCaps)); err != nil {
+			_ = remote.Close()
+			return nil, err
+		}
+		hft, hpayload, _, herr := ac.readFrameWithTimeout(o.client.cfg.HandshakeTimeout)
+		if herr != nil || hft != FrameTypeHello {
+			_ = remote.Close()
+			return nil, ErrHandshakeFailed
+		}
+		_, caps, derr := DecodeHello(hpayload)
+		if derr != nil {
+			_ = remote.Close()
+			return nil, derr
+		}
+		if caps&CapTLSBind != 0 {
+			if err := applyMandatoryTLSBinding(ac, remote); err != nil {
+				_ = remote.Close()
+				return nil, err
+			}
+		}
+	}
 	if err := ac.WriteControlFrame(FrameTypeConnect, []byte(address)); err != nil {
 		_ = remote.Close()
 		return nil, err
@@ -141,9 +163,15 @@ func (o *Outbound) Close() error {
 // ListenPacket opens a UDP relay PacketConn multiplexed over the active Hy2-Next
 // session (using unreliable RFC 9221 QUIC DATAGRAM when available, with ordered
 // stream fallback for oversized packets or TCP transport).
-func (o *Outbound) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+// The returned PacketConn lifetime is tied to the Outbound (not the setup ctx).
+func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	if o == nil || o.client == nil {
 		return nil, errors.New("hynext: nil outbound")
+	}
+	switch network {
+	case "", "udp", "udp4", "udp6":
+	default:
+		return nil, fmt.Errorf("hynext: unsupported outbound packet network %q", network)
 	}
 	if o.client.closed.Load() {
 		return nil, ErrMuxClosed
@@ -153,7 +181,8 @@ func (o *Outbound) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		return nil, err
 	}
 	appConn, relayConn := net.Pipe()
-	pctx, cancel := context.WithCancel(ctx)
+	// Decouple PacketConn lifetime from the caller's short dial/setup ctx.
+	pctx, cancel := context.WithCancel(o.client.ctx)
 	pc := &outboundPacketConn{
 		ctx:    pctx,
 		cancel: cancel,
@@ -226,6 +255,7 @@ type outboundPacketConn struct {
 
 	closed    atomic.Bool
 	closeOnce sync.Once
+	ioMu      sync.RWMutex
 	mu        sync.Mutex
 	rDeadline time.Time
 	wDeadline time.Time
@@ -264,12 +294,14 @@ func (p *outboundPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if p.closed.Load() {
-		return 0, net.ErrClosed
-	}
 	frame, err := encodeUDPFrame(addr.String(), b)
 	if err != nil {
 		return 0, err
+	}
+	p.ioMu.RLock()
+	defer p.ioMu.RUnlock()
+	if p.closed.Load() {
+		return 0, net.ErrClosed
 	}
 	if p.dg != nil {
 		if err := p.dg.send(p.streamID, frame); err == nil {
@@ -294,10 +326,12 @@ func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 func (p *outboundPacketConn) Close() error {
 	p.closeOnce.Do(func() {
+		p.ioMu.Lock()
 		p.closed.Store(true)
 		p.cancel()
 		p.inRing.Close()
 		_ = p.stream.Close()
+		p.ioMu.Unlock()
 	})
 	return nil
 }

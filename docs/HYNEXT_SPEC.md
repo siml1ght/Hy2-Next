@@ -1,7 +1,13 @@
-# HyNext Protocol Specification (v0.1)
+# Hy2-Next Protocol Specification (v0.19.0)
 
-> **Статус:** черновик рабочей спецификации прототипа `0.1` в ветке `feat/hynext-0.1`  
+> **Статус:** рабочая спецификация бета-версии **`v0.19.0`** (актуальные обновления поверх базового черновика `v0.1`).  
 > **Область применения:** прямое соединение `Клиент ↔ VPS` (без РФ-релеев и без задачи обхода жёстких «белых списков» по CIDR).
+> **Актуальная сводка реализации:**
+> - **Handshake:** переменная длина (`178–538 B ↔ 150–470 B`, HMAC-SHA256 + случайный падинг) + `ReplayCache` + мгновенный fail-open на HTTP-зондах + async `peekTLSListener` (`0x16` → TLS, прочее → HTTP decoy).
+> - **Внешний UDP-слой (`ObfsPacketConn v2`):** `AES-256-CTR` + `16 B` random IV + `0..64 B` случайного trailing-паддинга (`ObfsModeRaw`, default) либо валидный **20-байтовый RFC 5389 STUN-заголовок** (`ObfsModeSTUN`: случайный тип `{0x0001, 0x0011, 0x0101}`, length `% 4 == 0`, cookie `0x2112A442`, случайный 12-байтовый Transaction ID). `DisablePathMTUDiscovery` удерживает пакеты `<= 1420 B`.
+> - **Криптография:** строго TLS 1.3 (отказ от TLS 1.2 после handshake, сохранение браузерного `ALPN ["h2","http/1.1"]` в `uTLS`) + `AES-256-GCM` (без ChaCha20), обязательный RFC 8446 §7.5 `TLS Exporter Binding`, ротация ключей `FrameTypeRekey` с рандомным паддингом (`39–263 B` body каждые `1 GiB`).
+> - **Lifecycle:** `-io-timeout 10m` по умолчанию, graceful `FIN` drain (write-half держится открытым до peer `FIN` или 2-го idle-таймаута), безопасный `Session Churn` (`defaultRetireGrace = 0`), `HandshakeTimeout` на этапе negotiation, `-quic-obfs-psk` (fail-closed в multi-user).
+> - **Экспериментальный 3-й транспорт:** `hynext/http_transport.go` (`net.Conn`, POST-only creation, cap/TTL, `410 Gone`, jittered `204` backoff) — пока только как библиотека, не подключён в CLI.
 
 ---
 
