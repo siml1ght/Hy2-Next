@@ -124,7 +124,7 @@ func main() {
 
 	ln := rawLn
 	if *useTLS {
-		tlsCfg, err := hynext.ServerTLSConfig(*tlsCert, *tlsKey, *tlsCN)
+		tlsCfg, err := hynext.ServerTLSConfigWithH2(*tlsCert, *tlsKey, *tlsCN)
 		if err != nil {
 			_ = rawLn.Close()
 			log.Fatalf("hynext-server: TLS config: %v", err)

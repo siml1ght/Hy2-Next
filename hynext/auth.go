@@ -20,11 +20,12 @@ const (
 	CapProfileHop  uint32 = 1 << 2
 	CapBurstSmear  uint32 = 1 << 3
 	CapBulkRotate  uint32 = 1 << 4
-	CapDatagram    uint32 = 1 << 5
-	CapRekey       uint32 = 1 << 6
-	CapTLSBind     uint32 = 1 << 7
+	CapDatagram      uint32 = 1 << 5
+	CapRekey         uint32 = 1 << 6
+	CapTLSBind       uint32 = 1 << 7
+	CapDatagramRekey uint32 = 1 << 8
 
-	DefaultCaps = CapStreamReset | CapUDPAssoc | CapProfileHop | CapBurstSmear | CapBulkRotate | CapDatagram | CapRekey | CapTLSBind
+	DefaultCaps = CapStreamReset | CapUDPAssoc | CapProfileHop | CapBurstSmear | CapBulkRotate | CapDatagram | CapRekey | CapTLSBind | CapDatagramRekey
 
 	helloPayloadSize = 6
 )

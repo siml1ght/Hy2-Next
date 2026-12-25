@@ -92,13 +92,17 @@ func ServerTLSConfigWithH2(certFile, keyFile, selfSignedCN string) (*tls.Config,
 	return cfg, nil
 }
 
-// ClientTLSConfig returns a TLS 1.3-only client config with configurable SNI.
+var defaultTLSClientSessionCache = tls.NewLRUClientSessionCache(64)
+
+// ClientTLSConfig returns a TLS 1.3-only client config with configurable SNI
+// and LRU session resumption cache.
 func ClientTLSConfig(serverName string, insecure bool) *tls.Config {
 	return &tls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure,
 		MinVersion:         tls.VersionTLS13,
 		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: defaultTLSClientSessionCache,
 	}
 }
 

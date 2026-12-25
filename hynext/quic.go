@@ -79,13 +79,15 @@ func ServerQUICTLSConfig(certFile, keyFile, selfSignedCN string) (*tls.Config, e
 	return cfg, nil
 }
 
-// ClientQUICTLSConfig returns a TLS 1.3 client config suitable for QUIC (ALPN h3).
+// ClientQUICTLSConfig returns a TLS 1.3 client config suitable for QUIC (ALPN h3)
+// with LRU session resumption cache.
 func ClientQUICTLSConfig(serverName string, insecure bool) *tls.Config {
 	return &tls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure,
 		MinVersion:         tls.VersionTLS13,
 		NextProtos:         []string{quicALPN},
+		ClientSessionCache: defaultTLSClientSessionCache,
 	}
 }
 

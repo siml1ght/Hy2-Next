@@ -11,6 +11,8 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
+var defaultUTLSClientSessionCache = utls.NewLRUClientSessionCache(64)
+
 // ResolveAutoFingerprint picks a browser ClientHello profile that aligns with
 // the host OS TCP stack (JA4 <-> JA4T coherence) rather than blindly sending a
 // mismatched fingerprint across platforms.
@@ -110,6 +112,7 @@ func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Conte
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure,
 		MinVersion:         utls.VersionTLS13,
+		ClientSessionCache: defaultUTLSClientSessionCache,
 	}
 	uConn := utls.UClient(tlsTarget, uCfg, helloID)
 	// Presets can override MinVersion while building the ClientHello.

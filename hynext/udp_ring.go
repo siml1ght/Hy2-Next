@@ -118,21 +118,31 @@ func (q *udpRingQueue) Dropped() uint64 {
 	return q.dropped.Load()
 }
 
+type dgRecvState struct {
+	aead   cipher.AEAD
+	base   [GCMNonceSize]byte
+	epoch  uint32
+	repMu  sync.Mutex
+	maxSeq uint64
+	mask   uint64
+}
+
 // DatagramAEAD encrypts unreliable RFC 9221 QUIC datagrams using directional
 // AES-256-GCM keys (no ChaCha20) with an explicit 8-byte sequence header so
 // out-of-order or lost datagrams never desynchronize decryption.
-// Open enforces a 64-packet sliding anti-replay window after AEAD verification.
+// Open enforces a 64-packet sliding anti-replay window after AEAD verification
+// and retains a 1-epoch grace window on receive during key rotation.
 type DatagramAEAD struct {
-	sendAEAD cipher.AEAD
-	sendBase [GCMNonceSize]byte
-	sendSeq  atomic.Uint64
+	isServer bool
 
-	recvAEAD cipher.AEAD
-	recvBase [GCMNonceSize]byte
+	mu        sync.RWMutex
+	sendAEAD  cipher.AEAD
+	sendBase  [GCMNonceSize]byte
+	sendEpoch uint32
+	sendSeq   atomic.Uint64
 
-	replayMu     sync.Mutex
-	replayMaxSeq uint64
-	replayMask   uint64
+	curRecv  *dgRecvState
+	prevRecv *dgRecvState
 }
 
 // NewDatagramAEAD derives independent directional AES-256-GCM datagram keys
@@ -161,15 +171,80 @@ func NewDatagramAEAD(keys *SessionKeys, isServer bool) (*DatagramAEAD, error) {
 		return nil, err
 	}
 	return &DatagramAEAD{
+		isServer: isServer,
 		sendAEAD: sendAEAD,
 		sendBase: sendBase,
-		recvAEAD: recvAEAD,
-		recvBase: recvBase,
+		curRecv: &dgRecvState{
+			aead:  recvAEAD,
+			base:  recvBase,
+			epoch: 0,
+		},
 	}, nil
+}
+
+func (d *DatagramAEAD) sendLabels() (string, string) {
+	if d.isServer {
+		return "s2c-dg-aes256gcm", "s2c-dg-nonce"
+	}
+	return "c2s-dg-aes256gcm", "c2s-dg-nonce"
+}
+
+func (d *DatagramAEAD) recvLabels() (string, string) {
+	if d.isServer {
+		return "c2s-dg-aes256gcm", "c2s-dg-nonce"
+	}
+	return "s2c-dg-aes256gcm", "s2c-dg-nonce"
+}
+
+// RotateSend derives and installs a new outgoing datagram key for epoch.
+func (d *DatagramAEAD) RotateSend(streamSendKey [AES256KeySize]byte, streamSendBase [GCMNonceSize]byte, epoch uint32) error {
+	kLabel, nLabel := d.sendLabels()
+	nextKey := deriveDatagramKey(streamSendKey, kLabel)
+	nextBase := deriveDatagramNonce(streamSendBase, nLabel)
+	nextAEAD, err := newAES256GCM(nextKey)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if epoch <= d.sendEpoch {
+		return nil
+	}
+	d.sendAEAD = nextAEAD
+	d.sendBase = nextBase
+	d.sendEpoch = epoch
+	d.sendSeq.Store(0)
+	return nil
+}
+
+// RotateRecv derives and installs a new incoming datagram key for epoch,
+// preserving the previous epoch for a 1-epoch grace window on late packets.
+func (d *DatagramAEAD) RotateRecv(streamRecvKey [AES256KeySize]byte, streamRecvBase [GCMNonceSize]byte, epoch uint32) error {
+	kLabel, nLabel := d.recvLabels()
+	nextKey := deriveDatagramKey(streamRecvKey, kLabel)
+	nextBase := deriveDatagramNonce(streamRecvBase, nLabel)
+	nextAEAD, err := newAES256GCM(nextKey)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.curRecv != nil && epoch <= d.curRecv.epoch {
+		return nil
+	}
+	d.prevRecv = d.curRecv
+	d.curRecv = &dgRecvState{
+		aead:  nextAEAD,
+		base:  nextBase,
+		epoch: epoch,
+	}
+	return nil
 }
 
 // Seal encrypts one datagram into [seq(8)][ciphertext+tag].
 func (d *DatagramAEAD) Seal(plaintext []byte) []byte {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	seq := d.sendSeq.Add(1)
 	nonce := makeNonce(d.sendBase, seq)
 	out := make([]byte, datagramSeqSize, datagramSeqSize+len(plaintext)+GCMTagSize)
@@ -179,55 +254,79 @@ func (d *DatagramAEAD) Seal(plaintext []byte) []byte {
 
 // Open decrypts and authenticates a datagram produced by Seal.
 // Safe for out-of-order and lossy delivery; rejects replayed or too-old seqs.
+// Falls back to the previous epoch (1-epoch grace window) for late in-flight
+// datagrams across a key rotation boundary.
 func (d *DatagramAEAD) Open(packet []byte) ([]byte, error) {
 	if len(packet) < datagramSeqSize+GCMTagSize {
 		return nil, ErrDatagramTooShort
 	}
+	d.mu.RLock()
+	cur, prev := d.curRecv, d.prevRecv
+	d.mu.RUnlock()
+
+	plain, err := openWithState(cur, packet)
+	if err == nil {
+		return plain, nil
+	}
+	if prev != nil && (errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrReplayDetected)) {
+		plainPrev, prevErr := openWithState(prev, packet)
+		if prevErr == nil {
+			return plainPrev, nil
+		}
+		if errors.Is(prevErr, ErrReplayDetected) {
+			return nil, ErrReplayDetected
+		}
+		return nil, ErrAuthFailed
+	}
+	return nil, err
+}
+
+func openWithState(st *dgRecvState, packet []byte) ([]byte, error) {
 	seq := binary.BigEndian.Uint64(packet[0:datagramSeqSize])
 	if seq == 0 {
 		return nil, ErrAuthFailed
 	}
 	// Pre-check replay window before AEAD Open to drop obvious replays cheaply.
-	if !d.checkReplayWindow(seq, false) {
+	if !st.checkReplayWindow(seq, false) {
 		return nil, ErrReplayDetected
 	}
-	nonce := makeNonce(d.recvBase, seq)
-	plain, err := d.recvAEAD.Open(nil, nonce[:], packet[datagramSeqSize:], packet[0:datagramSeqSize])
+	nonce := makeNonce(st.base, seq)
+	plain, err := st.aead.Open(nil, nonce[:], packet[datagramSeqSize:], packet[0:datagramSeqSize])
 	if err != nil {
 		return nil, ErrAuthFailed
 	}
 	// Commit seq into the sliding window only after AEAD authentication succeeds.
-	if !d.checkReplayWindow(seq, true) {
+	if !st.checkReplayWindow(seq, true) {
 		return nil, ErrReplayDetected
 	}
 	return plain, nil
 }
 
-func (d *DatagramAEAD) checkReplayWindow(seq uint64, commit bool) bool {
-	d.replayMu.Lock()
-	defer d.replayMu.Unlock()
-	if seq > d.replayMaxSeq {
+func (st *dgRecvState) checkReplayWindow(seq uint64, commit bool) bool {
+	st.repMu.Lock()
+	defer st.repMu.Unlock()
+	if seq > st.maxSeq {
 		if commit {
-			shift := seq - d.replayMaxSeq
+			shift := seq - st.maxSeq
 			if shift >= 64 {
-				d.replayMask = 1
+				st.mask = 1
 			} else {
-				d.replayMask = (d.replayMask << shift) | 1
+				st.mask = (st.mask << shift) | 1
 			}
-			d.replayMaxSeq = seq
+			st.maxSeq = seq
 		}
 		return true
 	}
-	diff := d.replayMaxSeq - seq
+	diff := st.maxSeq - seq
 	if diff >= 64 {
 		return false
 	}
 	bit := uint64(1) << diff
-	if d.replayMask&bit != 0 {
+	if st.mask&bit != 0 {
 		return false
 	}
 	if commit {
-		d.replayMask |= bit
+		st.mask |= bit
 	}
 	return true
 }

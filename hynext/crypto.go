@@ -134,6 +134,7 @@ type AEADFrameConn struct {
 	hopBytes      uint64
 	hopper        ProtocolHopper
 	adaptive      bool
+	onSendRekey   func(key [AES256KeySize]byte, base [GCMNonceSize]byte, epoch uint32)
 	writeMu       sync.Mutex
 
 	recvAEAD      cipher.AEAD
@@ -141,6 +142,7 @@ type AEADFrameConn struct {
 	recvNonceBase [GCMNonceSize]byte
 	recvEpoch     uint32
 	recvSeq       uint64
+	onRecvRekey   func(key [AES256KeySize]byte, base [GCMNonceSize]byte, epoch uint32)
 	readMu        sync.Mutex
 }
 
@@ -350,6 +352,17 @@ func (c *AEADFrameConn) ForceRekey() error {
 	return c.forceRekeyLocked()
 }
 
+// SetRekeyHooks registers callbacks invoked after outgoing/incoming session
+// keys rotate to a new epoch (used to keep DatagramAEAD keys synchronized).
+func (c *AEADFrameConn) SetRekeyHooks(onSend, onRecv func(key [AES256KeySize]byte, base [GCMNonceSize]byte, epoch uint32)) {
+	c.writeMu.Lock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	defer c.writeMu.Unlock()
+	c.onSendRekey = onSend
+	c.onRecvRekey = onRecv
+}
+
 func (c *AEADFrameConn) forceRekeyLocked() error {
 	if c.writeFailed {
 		return ErrStreamClosed
@@ -376,6 +389,9 @@ func (c *AEADFrameConn) forceRekeyLocked() error {
 	c.sendEpoch = nextEpoch
 	c.sendSeq = 0
 	c.epochBytes = 0
+	if c.onSendRekey != nil {
+		c.onSendRekey(nextKey, nextBase, nextEpoch)
+	}
 	return nil
 }
 
@@ -455,6 +471,9 @@ func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
 	c.recvNonceBase = nextBase
 	c.recvEpoch = nextEpoch
 	c.recvSeq = 0
+	if c.onRecvRekey != nil {
+		c.onRecvRekey(nextKey, nextBase, nextEpoch)
+	}
 	return nil
 }
 

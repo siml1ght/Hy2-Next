@@ -146,6 +146,34 @@ func (s *HTTPAssetServer) evictExpiredLocked(now time.Time) {
 	}
 }
 
+// StartSweeper starts a background goroutine that periodically evicts expired
+// idle sessions even when no new HTTP requests arrive. Call the returned stop
+// function to terminate it cleanly.
+func (s *HTTPAssetServer) StartSweeper(interval time.Duration) (stop func()) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	stopCh := make(chan struct{})
+	var once sync.Once
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case now := <-ticker.C:
+				s.mu.Lock()
+				s.evictExpiredLocked(now)
+				s.mu.Unlock()
+			}
+		}
+	}()
+	return func() {
+		once.Do(func() { close(stopCh) })
+	}
+}
+
 func (s *HTTPAssetServer) get(id string) *httpAssetSession {
 	now := time.Now()
 	s.mu.Lock()

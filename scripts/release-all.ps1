@@ -3,6 +3,7 @@
     [switch]$SkipTests,
     [switch]$SkipRace,
     [switch]$SkipAPK,
+    [switch]$SkipSingBox,
     [switch]$ReuseAPK,
     [switch]$DeployVPS,
     [switch]$UpdateWindows,
@@ -14,6 +15,7 @@
     [string]$SshKey = '',
     [string]$LanIp = '',
     [string]$NB4ARoot = '',
+    [string]$SingBoxRepo = '',
     [string]$AndroidEnv = '',
     [string]$JavaHome = '',
     [string]$ExpectedApkCertSha256 = ''
@@ -43,6 +45,7 @@ if ([string]::IsNullOrWhiteSpace($LanIp)) {
     $LanIp = if ($localCfg['LanIp']) { $localCfg['LanIp'] } else { '127.0.0.1' }
 }
 if ([string]::IsNullOrWhiteSpace($NB4ARoot)) { $NB4ARoot = $localCfg['NB4ARoot'] }
+if ([string]::IsNullOrWhiteSpace($SingBoxRepo)) { $SingBoxRepo = $localCfg['SingBoxRepo'] }
 if ([string]::IsNullOrWhiteSpace($AndroidEnv)) { $AndroidEnv = $localCfg['AndroidEnv'] }
 if ([string]::IsNullOrWhiteSpace($JavaHome)) { $JavaHome = $localCfg['JavaHome'] }
 if ([string]::IsNullOrWhiteSpace($ExpectedApkCertSha256)) { $ExpectedApkCertSha256 = $localCfg['ExpectedApkCertSha256'] }
@@ -159,6 +162,34 @@ Pop-Location
 if ($e1 -ne 0) { Write-Error "Linux server build failed ($e1)"; exit $e1 }
 if ($e2 -ne 0) { Write-Error "Windows client build failed ($e2)"; exit $e2 }
 
+# 3b. Build Desktop sing-box-hynext (windows/amd64)
+$singboxName = "sing-box-hynext-$tag-windows-amd64.exe"
+$singboxPath = Join-Path $outDir $singboxName
+$singboxBuilt = $false
+
+if (-not $SkipSingBox -and -not [string]::IsNullOrWhiteSpace($SingBoxRepo) -and (Test-Path $SingBoxRepo)) {
+    Write-Output "=== [3b] Building Desktop sing-box-hynext (windows/amd64) ==="
+    Push-Location $SingBoxRepo
+    $env:GOTOOLCHAIN = 'go1.23.6'
+    $env:CGO_ENABLED = '0'
+    $env:GOOS = 'windows'; $env:GOARCH = 'amd64'
+    & go build -trimpath `
+        -tags='with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_dhcp,with_acme' `
+        -ldflags="-s -w -X github.com/sagernet/sing-box/constant.Version=1.12.19-hynext-$ver" `
+        -o $singboxPath ./cmd/sing-box
+    $es = $LASTEXITCODE
+    Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
+    Pop-Location
+    if ($es -ne 0) { Write-Error "sing-box-hynext build failed ($es)"; exit $es }
+    & $singboxPath version
+    if ($LASTEXITCODE -ne 0) { Write-Error "sing-box-hynext version check failed ($LASTEXITCODE)"; exit $LASTEXITCODE }
+    $singboxBuilt = $true
+} elseif (-not $SkipSingBox) {
+    Write-Output "=== [3b] SingBoxRepo not configured; skipping sing-box-hynext build ==="
+} else {
+    Write-Output "=== [3b] Skipping sing-box-hynext (-SkipSingBox) ==="
+}
+
 # 4. Build (or Reuse) libcore.aar + Signed NekoBox HyNext APK
 $apkName = "NekoBox-HyNext-$tag-arm64.apk"
 $apkPath = Join-Path $outDir $apkName
@@ -249,6 +280,7 @@ if (-not $SkipAPK) {
 # 5. Generate SHA256SUMS.txt, latest.json, index.html & Mirror to latest/
 Write-Output "=== [5/6] Generating SHA256SUMS.txt, latest.json, index.html ==="
 $filesToHash = @($serverPath, $clientPath)
+if ($singboxBuilt) { $filesToHash += $singboxPath }
 if ($apkBuilt) { $filesToHash += $apkPath }
 
 $shaLines = New-Object System.Collections.Generic.List[string]
@@ -257,7 +289,15 @@ foreach ($fp in $filesToHash) {
     $fi = Get-Item $fp
     $hash = (Get-FileHash -Path $fp -Algorithm SHA256).Hash.ToLower()
     $shaLines.Add("$hash  $($fi.Name)")
-    $key = if ($fi.Name -like '*.apk') { 'android_arm64' } elseif ($fi.Name -like '*.exe') { 'windows_amd64' } else { 'linux_amd64' }
+    $key = if ($fi.Name -like '*.apk') {
+        'android_arm64'
+    } elseif ($fi.Name -like 'sing-box-hynext-*.exe') {
+        'singbox_windows_amd64'
+    } elseif ($fi.Name -like '*.exe') {
+        'windows_amd64'
+    } else {
+        'linux_amd64'
+    }
     $artifactsObj[$key] = [ordered]@{
         file   = $fi.Name
         size   = $fi.Length
@@ -283,6 +323,10 @@ Copy-Item -Force -Path $serverPath -Destination (Join-Path $latestDir $serverNam
 Copy-Item -Force -Path $serverPath -Destination (Join-Path $latestDir 'hynext-server-latest-linux-amd64')
 Copy-Item -Force -Path $clientPath -Destination (Join-Path $latestDir $clientName)
 Copy-Item -Force -Path $clientPath -Destination (Join-Path $latestDir 'hynext-client-latest-windows-amd64.exe')
+if ($singboxBuilt) {
+    Copy-Item -Force -Path $singboxPath -Destination (Join-Path $latestDir $singboxName)
+    Copy-Item -Force -Path $singboxPath -Destination (Join-Path $latestDir 'sing-box-hynext-latest-windows-amd64.exe')
+}
 if ($apkBuilt) {
     Copy-Item -Force -Path $apkPath -Destination (Join-Path $latestDir $apkName)
     Copy-Item -Force -Path $apkPath -Destination (Join-Path $latestDir 'NekoBox-HyNext-latest-arm64.apk')
@@ -297,6 +341,11 @@ $apkCardHtml = if ($apkBuilt) {
 } else {
     "<div class='meta'>Android APK not included in this run.</div>"
 }
+$sbCardHtml = if ($singboxBuilt) {
+    $sb = $artifactsObj['singbox_windows_amd64']
+    $sbMb = [math]::Round($sb.size / 1MB, 2)
+    "<div class='card'><a class='btn' href='$singboxName'>Download Desktop sing-box-hynext ($sbMb MB)</a><div class='meta'><code>$($sb.file)</code><br>SHA-256: <span class='hash'>$($sb.sha256)</span></div></div>"
+} else { "" }
 $winInfo = $artifactsObj['windows_amd64']
 $winMb = [math]::Round($winInfo.size / 1MB, 2)
 $linInfo = $artifactsObj['linux_amd64']
@@ -331,6 +380,7 @@ $indexHtml = @"
     <a class="btn" href="$clientName">Download Windows Client ($winMb MB)</a>
     <div class="meta"><code>$clientName</code><br>SHA-256: <span class="hash">$($winInfo.sha256)</span></div>
   </div>
+  $sbCardHtml
   <div class="card">
     <a class="btn" href="$serverName">Download Linux Server ($linMb MB)</a>
     <div class="meta"><code>$serverName</code><br>SHA-256: <span class="hash">$($linInfo.sha256)</span></div>
@@ -361,6 +411,19 @@ if ($UpdateWindows) {
         Write-Output "hynext-client-current.exe is locked; staged $pendingExe (auto-swaps on next launch)"
     }
     Write-Utf8NoBom (Join-Path $WinBinDir 'VERSION.txt') "$tag`n"
+    if ($singboxBuilt) {
+        Copy-Item -Force -Path $singboxPath -Destination (Join-Path $WinBinDir "sing-box-hynext-$tag.exe")
+        $curSB = Join-Path $WinBinDir 'sing-box-hynext-current.exe'
+        $pendingSB = Join-Path $WinBinDir 'sing-box-hynext-pending.exe'
+        try {
+            Copy-Item -Force -Path $singboxPath -Destination $curSB -ErrorAction Stop
+            if (Test-Path $pendingSB) { Remove-Item -Force $pendingSB -ErrorAction SilentlyContinue }
+            Write-Output "Updated $curSB -> $tag"
+        } catch {
+            Copy-Item -Force -Path $singboxPath -Destination $pendingSB
+            Write-Output "sing-box-hynext-current.exe is locked; staged $pendingSB"
+        }
+    }
 }
 
 if ($DeployVPS) {
@@ -444,6 +507,9 @@ if ($PublishGitHub) {
         "- **Linux server:** ``$serverName``",
         "- **Windows client:** ``$clientName``"
     )
+    if ($singboxBuilt) {
+        $notesLines += "- **Desktop sing-box core (Windows):** ``$singboxName`` (see ``docs/SING_BOX_DESKTOP.md``)"
+    }
     if ($apkBuilt) {
         $notesLines += "- **Android APK (arm64-v8a):** ``$apkName`` (``$apkVersionName``, versionCode ``$apkVersionCode``)"
     }
@@ -458,6 +524,7 @@ if ($PublishGitHub) {
     Write-Utf8NoBom $notesPath (($notesLines -join "`n") + "`n")
 
     $ghAssets = @($serverPath, $clientPath, (Join-Path $outDir 'SHA256SUMS.txt'), (Join-Path $outDir 'latest.json'))
+    if ($singboxBuilt) { $ghAssets += $singboxPath }
     if ($apkBuilt) { $ghAssets += $apkPath }
     & gh release view $tag --repo $githubRepo | Out-Null
     if ($LASTEXITCODE -eq 0) {

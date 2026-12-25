@@ -2,7 +2,7 @@
 
 Custom anti-DPI proxy protocol written in Go, designed for low-fingerprint TLS 1.3 + obfuscated QUIC transport, resilient multiplexing, and live traffic-shape rotation.
 
-> **Status:** `v0.20.1` — active development. Prebuilt Linux server, Windows client, and Android (`NekoBox HyNext`) APK binaries are published on [GitHub Releases](https://github.com/siml1ght/Hy2-Next/releases/latest).
+> **Status:** `v0.21.0` — active development. Prebuilt Linux server, Windows client, Desktop `sing-box-hynext` core, and Android (`NekoBox HyNext`) APK binaries are published on [GitHub Releases](https://github.com/siml1ght/Hy2-Next/releases/latest).
 
 ## Quick Install
 
@@ -28,6 +28,8 @@ irm https://raw.githubusercontent.com/siml1ght/Hy2-Next/main/scripts/install-cli
 ```
 This verifies SHA-256 against `SHA256SUMS.txt`, installs `hynext-client-current.exe` to `%LOCALAPPDATA%\HyNext`, and places `update-hynext.ps1` beside it for one-command updates.
 
+For GUI clients (**v2rayN**, **Throne**, **NekoBox Desktop**, or standalone TUN + Clash API dashboard), download `sing-box-hynext-*-windows-amd64.exe` from Releases — see [docs/SING_BOX_DESKTOP.md](docs/SING_BOX_DESKTOP.md).
+
 ### Android (`NekoBox HyNext`)
 Download `NekoBox-HyNext-*-arm64.apk` from [Releases](https://github.com/siml1ght/Hy2-Next/releases/latest) and install it. From `v0.20.1+`, you can update directly inside the app via **About → Check update** (downloads the APK, verifies SHA-256, and opens the Android installer).
 
@@ -39,7 +41,7 @@ Download `NekoBox-HyNext-*-arm64.apk` from [Releases](https://github.com/siml1gh
   - `ObfsModeRaw` (`v0.15+` compat): hardware `AES-256-CTR` + `16 B` random IV + `0..64 B` random trailing padding.
   - `ObfsModeSTUN` (`-quic-obfs-mode stun`): valid 20-byte RFC 5389 STUN header (random request/indication type from `{0x0001, 0x0011}`, 4-byte-aligned message length, magic cookie `0x2112A442`, random 12-byte transaction ID). Both sides must be `v0.19.0+` when enabling `stun`.
   - `DisablePathMTUDiscovery`: keeps UDP packets under `1420 B` (safe for PPPoE/mobile MTUs).
-- **AES-256-GCM Only** — Strictly TLS 1.3 (TLS 1.2 rejected post-handshake) and AES-256-GCM framing (no ChaCha20), mandatory RFC 8446 §7.5 `TLS Exporter Binding`, and padded in-session `FrameTypeRekey` (`39–263 B` body every `1 GiB`).
+- **AES-256-GCM Only & Session Resumption** — Strictly TLS 1.3 (TLS 1.2 rejected post-handshake) with server `h2,http/1.1` ALPN parity, LRU **TLS 1.3 Session Resumption** (`ClientSessionCache`), AES-256-GCM framing (no ChaCha20), mandatory RFC 8446 §7.5 `TLS Exporter Binding`, padded in-session `FrameTypeRekey` (`39–263 B` body every `1 GiB`), and synchronized **`DatagramAEAD` rekey** (`CapDatagramRekey`) with a 1-epoch grace window.
 - **Stream Multiplexing & UDP** — Persistent Mux pool with graceful `FIN` drain on idle expiry (keeps write-half open until peer `FIN` or 2nd idle timeout), safe `Session Churn` (never kills active streams), `10m` default IO timeout, QUIC `MaxIdleTimeout` coupled to `-io-timeout` (floor `60s`), and live RFC 9221 `QUIC DATAGRAM` (`64`-packet anti-replay window + drop-oldest ring + stream fallback).
 - **Traffic Shaping & Stealth**
   - Embedded built-in `.mimic` JSON profiles (`https_stream`, `http3_cdn`, `webrtc_media`) with live **`ProfileHopper`** rotation (`-mimic-hop builtin`).

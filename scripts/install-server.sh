@@ -275,7 +275,11 @@ if [[ -z "$HOST" ]]; then
   HOST="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || echo 'YOUR_SERVER_IP')"
 fi
 
-URI="hynext://${PSK}@${HOST}:${PORT}?transport=auto&obfs_mode=stun&tls_sni=${SNI}&mimic_hop=1#HyNext"
+URI="hynext://${PSK}@${HOST}:${PORT}?transport=auto&obfs_mode=stun&sni=${SNI}&mimic_hop=1"
+if [[ -n "$ACTIVE_PORT_RANGE" ]]; then
+  URI="${URI}&udp_range=${ACTIVE_PORT_RANGE}"
+fi
+URI="${URI}#HyNext"
 echo ""
 echo "=== Hy2-Next ${TAG} is running ==="
 echo "Service:    systemctl status hynext-server"
