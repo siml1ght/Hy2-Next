@@ -72,6 +72,18 @@ type HTTPAssetServer struct {
 	handler     func(io.ReadWriteCloser)
 }
 
+// NewHTTPAssetConnServer creates an HTTPAssetServer accepting a net.Conn
+// handler directly (e.g. ProxyServer.HandleConn) without a type assertion.
+func NewHTTPAssetConnServer(prefix string, handler func(net.Conn)) *HTTPAssetServer {
+	var wrapped func(io.ReadWriteCloser)
+	if handler != nil {
+		wrapped = func(rwc io.ReadWriteCloser) {
+			handler(rwc.(net.Conn))
+		}
+	}
+	return NewHTTPAssetServer(prefix, wrapped)
+}
+
 // NewHTTPAssetServer creates an HTTPAssetServer serving under prefix with
 // bounded session count and idle TTL eviction.
 func NewHTTPAssetServer(prefix string, handler func(io.ReadWriteCloser)) *HTTPAssetServer {
@@ -197,6 +209,12 @@ func (s *HTTPAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(data) > 0 {
 			select {
+			case <-sess.done:
+				w.WriteHeader(http.StatusGone)
+				return
+			default:
+			}
+			select {
 			case sess.toServer <- data:
 			case <-sess.done:
 				w.WriteHeader(http.StatusGone)
@@ -209,7 +227,7 @@ func (s *HTTPAssetServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		sess := s.get(id)
 		if sess == nil {
-			w.WriteHeader(http.StatusGone)
+			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -357,10 +375,10 @@ func (c *httpAssetClient) Read(p []byte) (int, error) {
 		if len(body) > httpAssetMaxChunk {
 			return 0, errors.New("hynext: http asset chunk exceeds maximum size")
 		}
-		if resp.StatusCode == http.StatusGone {
+		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusNotFound {
 			return 0, io.EOF
 		}
-		if resp.StatusCode == http.StatusNoContent {
+		if resp.StatusCode == http.StatusNoContent || (resp.StatusCode == http.StatusOK && len(body) == 0) {
 			if c.ctx.Err() != nil {
 				return 0, io.EOF
 			}
@@ -394,9 +412,6 @@ func (c *httpAssetClient) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("hynext: http asset read status %d", resp.StatusCode)
 		}
 		backoff = 25 * time.Millisecond
-		if len(body) == 0 {
-			continue
-		}
 		n := copy(p, body)
 		if n < len(body) {
 			c.mu.Lock()

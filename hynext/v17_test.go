@@ -59,13 +59,18 @@ func TestObfsSTUNModeRoundTripAndRejectsGarbage(t *testing.T) {
 		t.Fatalf("expected non-zero STUN transaction ID")
 	}
 
-	// Non-STUN garbage AND malformed STUN (length not multiple of 4 / wrong length) must be dropped.
+	// Non-STUN garbage, malformed STUN (bad length), and response-class (0x0101) must be dropped.
 	_, _ = cliRaw.WriteTo(bytes.Repeat([]byte{0xAA}, 48), srvRaw.LocalAddr())
 	badSTUN := make([]byte, stunHeaderSize+ObfsSaltSize+17)
 	binary.BigEndian.PutUint16(badSTUN[0:2], 0x0001)
 	binary.BigEndian.PutUint16(badSTUN[2:4], 17) // neither %4==0 nor matching body length
 	copy(badSTUN[4:8], stunMagicCookie[:])
 	_, _ = cliRaw.WriteTo(badSTUN, srvRaw.LocalAddr())
+	respClass := make([]byte, stunHeaderSize+ObfsSaltSize+20)
+	binary.BigEndian.PutUint16(respClass[0:2], 0x0101) // response class disallowed
+	binary.BigEndian.PutUint16(respClass[2:4], ObfsSaltSize+20)
+	copy(respClass[4:8], stunMagicCookie[:])
+	_, _ = cliRaw.WriteTo(respClass, srvRaw.LocalAddr())
 	if _, err := obfsCli.WriteTo(pkt, srvRaw.LocalAddr()); err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +80,8 @@ func TestObfsSTUNModeRoundTripAndRejectsGarbage(t *testing.T) {
 	if err != nil || !bytes.Equal(out[:rn], pkt) {
 		t.Fatalf("STUN round-trip failed: rn=%d err=%v", rn, err)
 	}
-	if obfsSrv.DroppedProbes() < 2 {
-		t.Fatalf("expected garbage and malformed STUN packets to be dropped, got %d", obfsSrv.DroppedProbes())
+	if obfsSrv.DroppedProbes() < 3 {
+		t.Fatalf("expected garbage, malformed STUN, and 0x0101 packets to be dropped, got %d", obfsSrv.DroppedProbes())
 	}
 }
 

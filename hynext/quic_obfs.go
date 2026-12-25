@@ -40,11 +40,12 @@ const (
 
 var (
 	stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
-	stunMsgTypes    = [3]uint16{0x0001, 0x0011, 0x0101}
+	// Request/indication types only (no 0x0101 response class on wire).
+	stunMsgTypes = [2]uint16{0x0001, 0x0011}
 )
 
 func isValidSTUNMsgType(t uint16) bool {
-	return t == 0x0001 || t == 0x0011 || t == 0x0101
+	return t == 0x0001 || t == 0x0011
 }
 
 var defaultObfsSTUN atomic.Bool

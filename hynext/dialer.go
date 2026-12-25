@@ -160,9 +160,10 @@ func (o *Outbound) Close() error {
 	return nil
 }
 
-// ListenPacket opens a UDP relay PacketConn multiplexed over the active Hy2-Next
-// session (using unreliable RFC 9221 QUIC DATAGRAM when available, with ordered
-// stream fallback for oversized packets or TCP transport).
+// ListenPacket opens an unconnected UDP relay PacketConn multiplexed over the
+// active Hy2-Next session (using unreliable RFC 9221 QUIC DATAGRAM when
+// available, with ordered stream fallback for oversized packets or TCP transport).
+// The address parameter is an optional hint; callers pass destination via WriteTo.
 // The returned PacketConn lifetime is tied to the Outbound (not the setup ctx).
 func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	if o == nil || o.client == nil {
@@ -298,24 +299,35 @@ func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Hold ioMu.RLock ONLY around the closed check and non-blocking datagram send
+	// so a blocking stream.Write fallback can never deadlock with Close().
 	p.ioMu.RLock()
-	defer p.ioMu.RUnlock()
 	if p.closed.Load() {
+		p.ioMu.RUnlock()
 		return 0, net.ErrClosed
 	}
 	if p.dg != nil {
 		if err := p.dg.send(p.streamID, frame); err == nil {
+			p.ioMu.RUnlock()
 			if p.touch != nil {
 				p.touch()
 			}
 			return len(b), nil
 		}
 	}
+	p.ioMu.RUnlock()
+
+	if p.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	p.mu.Lock()
 	dl := p.wDeadline
 	p.mu.Unlock()
 	_ = p.stream.SetWriteDeadline(dl)
 	if _, err := p.stream.Write(frame); err != nil {
+		if p.closed.Load() {
+			return 0, net.ErrClosed
+		}
 		return 0, err
 	}
 	if p.touch != nil {
@@ -326,11 +338,12 @@ func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 func (p *outboundPacketConn) Close() error {
 	p.closeOnce.Do(func() {
-		p.ioMu.Lock()
 		p.closed.Store(true)
 		p.cancel()
 		p.inRing.Close()
 		_ = p.stream.Close()
+		// Wait for any in-flight non-blocking datagram send holding RLock to exit.
+		p.ioMu.Lock()
 		p.ioMu.Unlock()
 	})
 	return nil

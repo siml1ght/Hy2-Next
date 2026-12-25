@@ -53,16 +53,37 @@ func TestHTTPAssetServerRejectsGETFloodAndHandlesClosedSessionWithoutSpin(t *tes
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// 1. GET-only requests for unknown sessions must return 410 and allocate 0 sessions.
+	// 1. GET-only requests for unknown sessions must return 404 and allocate 0 sessions.
 	for range 5 {
 		resp, err := ts.Client().Get(ts.URL + "/assets/chunk-deadbeef1234.bin")
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusGone {
-			t.Fatalf("expected 410 Gone for unknown GET session, got %d", resp.StatusCode)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 Not Found for unknown GET session, got %d", resp.StatusCode)
 		}
+	}
+	// Verify NewHTTPAssetConnServer hands a net.Conn directly to the handler.
+	gotNetConn := make(chan bool, 1)
+	connSrv := NewHTTPAssetConnServer("/assets/chunk-", func(c net.Conn) {
+		gotNetConn <- (c != nil)
+		_ = c.Close()
+	})
+	tsConn := httptest.NewServer(connSrv)
+	defer tsConn.Close()
+	if resp, err := tsConn.Client().Post(tsConn.URL+"/assets/chunk-conncheck123.bin", "application/octet-stream", strings.NewReader("a")); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	select {
+	case ok := <-gotNetConn:
+		if !ok {
+			t.Fatal("expected non-nil net.Conn")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("NewHTTPAssetConnServer did not invoke net.Conn handler")
 	}
 	srv.mu.Lock()
 	count := len(srv.sess)

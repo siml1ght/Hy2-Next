@@ -260,3 +260,41 @@ func TestOutboundNonMuxDialContextWithHello(t *testing.T) {
 		t.Fatalf("expected NM:hi, got %q err=%v", string(resp[:n]), err)
 	}
 }
+
+func TestOutboundPacketConnCloseUnblocksBlockedWriteTo(t *testing.T) {
+	appConn, _ := net.Pipe()
+	pctx, cancel := context.WithCancel(context.Background())
+	pc := &outboundPacketConn{
+		ctx:    pctx,
+		cancel: cancel,
+		stream: appConn,
+		inRing: newUDPRingQueue(8),
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := pc.WriteTo([]byte("blocked-udp"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353})
+		writeDone <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	closeDone := make(chan struct{})
+	go func() {
+		_ = pc.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Close() deadlocked while WriteTo() was blocked in stream.Write")
+	}
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked WriteTo() to fail after Close()")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("WriteTo() did not unblock after Close()")
+	}
+}
