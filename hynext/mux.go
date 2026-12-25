@@ -471,7 +471,7 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 			// the read deadline under deadlineMu so activity or concurrent peer
 			// FIN never resets back to full IOTimeout (Wave 1.1 P1-2).
 			if s.armReadDeadline(timeout) {
-				if s.idleExpired.Load() || (s.isUDP && s.peerFin.Load()) {
+				if !s.aborted.Load() && !s.transportGone.Load() && (s.idleExpired.Load() || (s.isUDP && s.peerFin.Load())) {
 					sentFIN = s.sendLocalFIN(ac)
 				}
 				return
@@ -664,9 +664,14 @@ drain:
 				resetTimer(rem)
 				continue
 			}
+			// If peer FIN already arrived, recvCh is closed and finite; continue
+			// draining instead of breaking and silently dropping unread frames.
+			if s.peerFin.Load() {
+				continue
+			}
 			// We are abandoning the stream without receiving peer FIN; send
 			// StreamReset so the peer releases its upstream FD and target slot.
-			if !s.peerFin.Load() && !s.aborted.Load() {
+			if !s.aborted.Load() {
 				s.reset(ac)
 			}
 			break drain

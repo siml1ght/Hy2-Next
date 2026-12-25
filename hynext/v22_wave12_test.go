@@ -491,3 +491,202 @@ func TestWave12_ExpiredReadDeadlineBufferedUDP(t *testing.T) {
 		t.Fatalf("expected buffered UDP \"abc\" after clearing deadline, got %q addr=%v err=%v", buf[:n], addr, err)
 	}
 }
+
+// 8. P0 regression: when peer FIN and StreamData arrive right at the half-close
+// grace boundary (racing with timer.C), relay must finish draining recvCh and
+// never silently truncate data with err == nil.
+func TestWave12_TimerRaceWithPeerFINNeverTruncates(t *testing.T) {
+	const payloadSize = 16384
+	expected := bytes.Repeat([]byte{0x5A}, payloadSize)
+
+	for trial := range 40 {
+		synctest.Test(t, func(t *testing.T) {
+			const ioTimeout = 10 * time.Minute
+			x, y := framePair(t, ioTimeout)
+			m := newMuxClientSession(x, nil)
+			defer m.close()
+
+			app, relay := halfClosePipe()
+			defer app.Close()
+
+			readyCh := make(chan error, 1)
+			relayErrCh := make(chan error, 1)
+			go func() {
+				replied, rerr := m.relay(relay, "127.0.0.1:80", ioTimeout, func() error {
+					readyCh <- nil
+					return nil
+				})
+				if !replied {
+					readyCh <- rerr
+				}
+				if rerr != nil {
+					_ = relay.Abort(rerr)
+				} else {
+					_ = relay.Close()
+				}
+				relayErrCh <- rerr
+			}()
+
+			openPayload := wantFrame(t, y, FrameTypeStreamOpen)
+			streamID, _, err := decodeStreamFrame(openPayload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := y.WriteControlFrame(FrameTypeStreamOK, encodeStreamFrame(streamID, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-readyCh; err != nil {
+				t.Fatal(err)
+			}
+
+			// Start background drainer on server side so client's FIN/keepalive never blocks.
+			go func() {
+				for {
+					if _, _, _, err := y.ReadFrame(); err != nil {
+						return
+					}
+				}
+			}()
+
+			// Client finishes writing; drain arms timer for defaultHalfCloseGrace.
+			if err := app.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			// Deliver response + FIN right at the grace boundary to race timer.C.
+			time.Sleep(defaultHalfCloseGrace)
+			if err := y.WriteControlFrame(FrameTypeStreamData, encodeStreamFrame(streamID, expected)); err != nil {
+				t.Fatal(err)
+			}
+			if err := y.WriteControlFrame(FrameTypeStreamClose, encodeStreamFrame(streamID, nil)); err != nil {
+				t.Fatal(err)
+			}
+
+			got, appErr := io.ReadAll(app)
+			rerr := <-relayErrCh
+			if len(got) != payloadSize && appErr == nil {
+				t.Fatalf("trial %d: silent truncation! got=%d/%d appErr=<nil> relayErr=%v", trial, len(got), payloadSize, rerr)
+			}
+			if appErr == nil && !bytes.Equal(got, expected) {
+				t.Fatalf("trial %d: payload mismatch with nil err", trial)
+			}
+			_ = x.Close()
+			_ = y.Close()
+			synctest.Wait()
+		})
+	}
+}
+
+// 9. P1 + P2 regressions:
+//   - Canceling DialContext right after readyCh <- nil aborts appConn with ctx.Err()
+//     so sender emits FrameTypeStreamReset (not FIN) and clears stream immediately.
+//   - ListenPacket with pre-canceled ctx returns ctx.Err() without dialing a mux tunnel.
+//   - pipeHalf.Write(nil) enforces closed, aborted, and expired write-deadline states.
+func TestWave12_CanceledDialRaceSendsResetNotFIN(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ioTimeout = 10 * time.Minute
+		x, y := framePair(t, ioTimeout)
+		defer x.Close()
+		defer y.Close()
+
+		m := newMuxClientSession(x, nil)
+		defer m.close()
+
+		finCh := make(chan struct{}, 2)
+		rstCh := make(chan struct{}, 2)
+		openCh := make(chan uint32, 2)
+		go func() {
+			for {
+				ft, payload, _, err := y.ReadFrame()
+				if err != nil {
+					return
+				}
+				switch ft {
+				case FrameTypeStreamOpen:
+					id, _, _ := decodeStreamFrame(payload)
+					openCh <- id
+				case FrameTypeStreamClose:
+					finCh <- struct{}{}
+				case FrameTypeStreamReset:
+					rstCh <- struct{}{}
+				}
+			}
+		}()
+
+		appConn, relayConn := halfClosePipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := m.relayContext(ctx, relayConn, "127.0.0.1:80", ioTimeout, func() error {
+				// Simulate StreamOK completing just before DialContext selects <-ctx.Done().
+				cancel()
+				_ = appConn.Abort(ctx.Err())
+				return nil
+			})
+			_ = relayConn.Close()
+			done <- err
+		}()
+
+		id := <-openCh
+		if err := y.WriteControlFrame(FrameTypeStreamOK, encodeStreamFrame(id, nil)); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+
+		select {
+		case <-rstCh:
+		case <-finCh:
+			t.Fatal("expected StreamReset (not StreamClose/FIN) on canceled DialContext race")
+		case <-time.After(time.Second):
+			t.Fatal("expected StreamReset after aborted DialContext")
+		}
+		m.mu.Lock()
+		remaining := len(m.streams)
+		m.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected 0 active streams after aborted DialContext, got %d", remaining)
+		}
+		synctest.Wait()
+	})
+
+	// ListenPacket with pre-canceled ctx must not dial a mux tunnel.
+	var dialCalls int
+	out, err := NewOutbound(SOCKS5ClientConfig{
+		ServerAddr: "127.0.0.1:1",
+		PSK:        []byte("wave12-precancel-udp"),
+		Mux:        true,
+		DialRemoteContext: func(context.Context, string) (net.Conn, error) {
+			dialCalls++
+			return nil, errors.New("should not dial")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if pc, err := out.ListenPacket(cctx, "udp", ""); !errors.Is(err, context.Canceled) || pc != nil {
+		t.Fatalf("expected (nil, context.Canceled), got (%v, %v)", pc, err)
+	}
+	if dialCalls != 0 {
+		t.Fatalf("ListenPacket dialed %d times on pre-canceled ctx (want 0)", dialCalls)
+	}
+
+	// pipeHalf.Write(nil) must respect expired deadline, close, and abort.
+	a, b := halfClosePipe()
+	if err := a.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Write(nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write(nil) with expired deadline: got %v, want ErrDeadlineExceeded", err)
+	}
+	_ = a.SetWriteDeadline(time.Time{})
+	_ = b.Abort(ErrStreamReset)
+	if _, err := a.Write(nil); !errors.Is(err, ErrStreamReset) {
+		t.Fatalf("Write(nil) after peer Abort: got %v, want ErrStreamReset", err)
+	}
+	_ = a.CloseWrite()
+	if _, err := a.Write(nil); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Write(nil) after CloseWrite: got %v, want ErrClosedPipe", err)
+	}
+}

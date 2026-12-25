@@ -111,6 +111,18 @@ func (h *pipeHalf) read(p []byte) (int, error) {
 func (h *pipeHalf) write(p []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.writeClosed {
+		return 0, io.ErrClosedPipe
+	}
+	if h.readClosed {
+		if h.readAbortErr != nil {
+			return 0, h.readAbortErr
+		}
+		return 0, io.ErrClosedPipe
+	}
+	if !h.wDeadline.IsZero() && !time.Now().Before(h.wDeadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	written := 0
 	for written < len(p) {
 		if h.writeClosed {

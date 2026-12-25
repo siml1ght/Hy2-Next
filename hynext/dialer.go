@@ -86,7 +86,7 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 			}()
 			select {
 			case <-ctx.Done():
-				_ = appConn.Close()
+				_ = appConn.Abort(ctx.Err())
 				return nil, ctx.Err()
 			case err := <-readyCh:
 				if err == nil {
@@ -200,6 +200,9 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 	if o.client.closed.Load() {
 		return nil, ErrMuxClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sess, err := o.client.getOrCreateMux()
 	if err != nil {
 		return nil, err
@@ -207,11 +210,6 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 	appConn, relayConn := net.Pipe()
 	// Decouple PacketConn lifetime from the caller's short dial/setup ctx,
 	// while still honoring ctx during StreamOpen negotiation (Wave 1.2 P1-2).
-	if err := ctx.Err(); err != nil {
-		_ = appConn.Close()
-		_ = relayConn.Close()
-		return nil, err
-	}
 	pctx, cancel := context.WithCancel(o.client.ctx)
 	pc := &outboundPacketConn{
 		ctx:     pctx,
