@@ -474,7 +474,7 @@ fi
 systemctl status hynext-server --no-pager -l | head -n 12
 "@
     $deployScriptUnix = $deployScript -replace "`r`n", "`n"
-    $deployScriptUnix | & ssh @sshOpts $VpsHost 'bash -s'
+    $deployScriptUnix | & ssh @sshOpts $VpsHost "tr -d '\r' | bash -s"
     if ($LASTEXITCODE -ne 0) { Write-Error "VPS deploy failed ($LASTEXITCODE)"; exit $LASTEXITCODE }
 }
 
