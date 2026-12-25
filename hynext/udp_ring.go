@@ -5,8 +5,11 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"net"
+	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/quic-go"
 )
@@ -108,10 +111,87 @@ func (q *udpRingQueue) Pop(ctx context.Context) ([]byte, bool) {
 	}
 }
 
+// PopWait returns the oldest datagram without spawning helper goroutines.
+// When wake is closed, it returns wokeByDeadlineChange=true so callers can
+// re-read their updated deadline immediately.
+func (q *udpRingQueue) PopWait(ctx context.Context, deadline time.Time, wake <-chan struct{}) ([]byte, bool, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return nil, false, net.ErrClosed
+		}
+		if ctx.Err() != nil {
+			q.mu.Unlock()
+			return nil, false, net.ErrClosed
+		}
+		if q.count > 0 {
+			pkt := q.buf[q.head]
+			q.buf[q.head] = nil
+			q.head = (q.head + 1) % len(q.buf)
+			q.count--
+			q.mu.Unlock()
+			return pkt, false, nil
+		}
+		q.mu.Unlock()
+
+		var timerCh <-chan time.Time
+		if !deadline.IsZero() {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return nil, false, os.ErrDeadlineExceeded
+			}
+			if timer == nil {
+				timer = time.NewTimer(rem)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(rem)
+			}
+			timerCh = timer.C
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, false, net.ErrClosed
+		case <-wake:
+			return nil, true, nil
+		case <-timerCh:
+			return nil, false, os.ErrDeadlineExceeded
+		case <-q.notify:
+		}
+	}
+}
+
 // Close wakes any waiting Pop call and stops accepting new packets.
 func (q *udpRingQueue) Close() {
 	q.mu.Lock()
 	q.closed = true
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+// CloseAndDrain closes the queue and drops any buffered packets so callers never
+// continue transmitting stale datagrams after teardown.
+func (q *udpRingQueue) CloseAndDrain() {
+	q.mu.Lock()
+	q.closed = true
+	clear(q.buf)
+	q.head = 0
+	q.count = 0
 	q.mu.Unlock()
 	select {
 	case q.notify <- struct{}{}:
@@ -348,6 +428,9 @@ type datagramMux struct {
 	sendRing     *udpRingQueue
 	maxWireBytes atomic.Int32
 	sendOnce     sync.Once
+	sendDone     chan struct{}
+	sendErrors   atomic.Uint64
+	sendTooLarge atomic.Uint64
 
 	mu      sync.RWMutex
 	streams map[uint32]*udpRingQueue
@@ -359,10 +442,22 @@ func newDatagramMux(conn DatagramConn, aead *DatagramAEAD) *datagramMux {
 		conn:     conn,
 		aead:     aead,
 		sendRing: newUDPRingQueue(defaultUDPRingCap),
+		sendDone: make(chan struct{}),
 		streams:  make(map[uint32]*udpRingQueue),
 	}
 	m.maxWireBytes.Store(defaultMaxDatagramWireBytes)
 	return m
+}
+
+// SendDone returns a channel that closes when sendLoop has exited (or
+// immediately on close if run was never started).
+func (m *datagramMux) SendDone() <-chan struct{} {
+	return m.sendDone
+}
+
+// Stats returns (droppedFromRing, sendErrors, tooLargeErrors).
+func (m *datagramMux) Stats() (dropped, errs, tooLarge uint64) {
+	return m.sendRing.Dropped(), m.sendErrors.Load(), m.sendTooLarge.Load()
 }
 
 func (m *datagramMux) register(streamID uint32) *udpRingQueue {
@@ -411,7 +506,11 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 	return nil
 }
 
+// sendLoop drains sendRing onto the underlying QUIC DatagramConn. On a dynamic
+// DatagramTooLargeError, maxWireBytes is shrunk so subsequent datagrams fall
+// back to the ordered stream (that single unreliable datagram is dropped).
 func (m *datagramMux) sendLoop(ctx context.Context) {
+	defer close(m.sendDone)
 	for {
 		pkt, ok := m.sendRing.Pop(ctx)
 		if !ok {
@@ -420,7 +519,10 @@ func (m *datagramMux) sendLoop(ctx context.Context) {
 		if err := m.conn.SendDatagram(pkt); err != nil {
 			var tooLarge *quic.DatagramTooLargeError
 			if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
+				m.sendTooLarge.Add(1)
 				m.maxWireBytes.Store(int32(tooLarge.MaxDatagramPayloadSize))
+			} else {
+				m.sendErrors.Add(1)
 			}
 		}
 	}
@@ -463,8 +565,10 @@ func (m *datagramMux) close() {
 		delete(m.streams, id)
 	}
 	m.mu.Unlock()
-	m.sendRing.Close()
+	m.sendRing.CloseAndDrain()
+	// If run() never launched sendLoop, close sendDone now so waiters never hang.
+	m.sendOnce.Do(func() { close(m.sendDone) })
 	for _, q := range queues {
-		q.Close()
+		q.CloseAndDrain()
 	}
 }

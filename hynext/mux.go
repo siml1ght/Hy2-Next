@@ -70,6 +70,7 @@ type muxStream struct {
 	recvCh       chan []byte
 	readyCh      chan bool
 	readySet     atomic.Bool
+	established  atomic.Bool
 	aborted      atomic.Bool
 	idleExpired  atomic.Bool
 	peerFin      atomic.Bool
@@ -80,6 +81,13 @@ type muxStream struct {
 	sentBytes    uint64
 	sentPadBytes uint64
 
+	deadlineMu         sync.Mutex
+	closeStartedAt     time.Time
+	peerFinAt          time.Time
+	halfCloseGrace     time.Duration
+	closeWriteDrain    time.Duration
+	localWriteInFlight bool
+
 	mu            sync.Mutex
 	fin           bool // peer has finished sending; queued bytes still belong to the reader
 	local         net.Conn
@@ -87,6 +95,140 @@ type muxStream struct {
 	queued        int
 	budget        *queueBudget
 	cancelDial    context.CancelFunc
+}
+
+func (s *muxStream) armReadDeadline(timeout time.Duration) bool {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	if s.transportGone.Load() || s.aborted.Load() || s.idleExpired.Load() {
+		return true
+	}
+	readTimeout := timeout
+	if s.peerFin.Load() {
+		if s.isUDP {
+			return true
+		}
+		if s.halfCloseGrace > 0 && s.halfCloseGrace < readTimeout {
+			readTimeout = s.halfCloseGrace
+		}
+	}
+	if s.local != nil {
+		_ = s.local.SetReadDeadline(time.Now().Add(readTimeout))
+	}
+	return false
+}
+
+func (s *muxStream) armWriteDeadline(timeout time.Duration, sentClosed bool) {
+	s.mu.Lock()
+	peerDone := s.fin
+	s.mu.Unlock()
+
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	now := time.Now()
+	dl := now.Add(timeout)
+	if sentClosed && s.halfCloseGrace > 0 {
+		capDL := now.Add(s.halfCloseGrace)
+		if capDL.Before(dl) {
+			dl = capDL
+		}
+	}
+	if s.idleExpired.Load() || s.peerFin.Load() || peerDone {
+		if s.closeStartedAt.IsZero() {
+			s.closeStartedAt = now
+		}
+		if s.closeWriteDrain > 0 {
+			capDL := s.closeStartedAt.Add(s.closeWriteDrain)
+			if capDL.Before(dl) {
+				dl = capDL
+			}
+		}
+	}
+	s.localWriteInFlight = true
+	if s.local != nil {
+		_ = s.local.SetWriteDeadline(dl)
+	}
+}
+
+func (s *muxStream) endLocalWrite() {
+	s.deadlineMu.Lock()
+	s.localWriteInFlight = false
+	s.deadlineMu.Unlock()
+}
+
+func (s *muxStream) shortenWriteDeadlineOnClose() {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	if s.closeStartedAt.IsZero() {
+		s.closeStartedAt = time.Now()
+	}
+	if s.localWriteInFlight && !s.aborted.Load() && s.local != nil && s.closeWriteDrain > 0 {
+		_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+	}
+}
+
+func (s *muxStream) signalIdleExpired() {
+	s.deadlineMu.Lock()
+	s.idleExpired.Store(true)
+	if s.closeStartedAt.IsZero() {
+		s.closeStartedAt = time.Now()
+	}
+	if s.local != nil {
+		_ = s.local.SetReadDeadline(time.Now())
+		if s.localWriteInFlight && !s.aborted.Load() && s.closeWriteDrain > 0 {
+			_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+		}
+	}
+	s.deadlineMu.Unlock()
+}
+
+func (s *muxStream) onSenderDone() {
+	s.deadlineMu.Lock()
+	if s.localWriteInFlight && !s.aborted.Load() && s.local != nil && s.halfCloseGrace > 0 {
+		dl := time.Now().Add(s.halfCloseGrace)
+		if !s.closeStartedAt.IsZero() && s.closeWriteDrain > 0 {
+			capDL := s.closeStartedAt.Add(s.closeWriteDrain)
+			if capDL.Before(dl) {
+				dl = capDL
+			}
+		}
+		_ = s.local.SetWriteDeadline(dl)
+	}
+	s.deadlineMu.Unlock()
+}
+
+func (s *muxStream) onPeerFIN() {
+	s.deadlineMu.Lock()
+	s.peerFin.Store(true)
+	now := time.Now()
+	if s.peerFinAt.IsZero() {
+		s.peerFinAt = now
+	}
+	if s.closeStartedAt.IsZero() {
+		s.closeStartedAt = now
+	}
+	if s.local != nil && !s.aborted.Load() {
+		if s.isUDP {
+			_ = s.local.SetReadDeadline(now)
+		} else if s.halfCloseGrace > 0 {
+			_ = s.local.SetReadDeadline(now.Add(s.halfCloseGrace))
+		}
+		if s.localWriteInFlight && s.closeWriteDrain > 0 {
+			_ = s.local.SetWriteDeadline(s.closeStartedAt.Add(s.closeWriteDrain))
+		}
+	}
+	s.deadlineMu.Unlock()
+	s.finish()
+}
+
+func (s *muxStream) peerFinElapsed() time.Duration {
+	s.deadlineMu.Lock()
+	t := s.peerFinAt
+	s.deadlineMu.Unlock()
+	if t.IsZero() {
+		return s.idle()
+	}
+	return time.Since(t)
 }
 
 func (s *muxStream) sendLocalFIN(ac *AEADFrameConn) bool {
@@ -133,12 +275,17 @@ func (s *muxStream) signalReady(ok bool) {
 
 func (s *muxStream) finish() {
 	s.mu.Lock()
+	newlyFinished := false
 	if !s.fin {
 		s.fin = true
 		close(s.recvCh)
 		s.signalReady(false)
+		newlyFinished = true
 	}
 	s.mu.Unlock()
+	if newlyFinished {
+		s.shortenWriteDeadlineOnClose()
+	}
 }
 
 func (s *muxStream) abort() bool {
@@ -148,9 +295,9 @@ func (s *muxStream) abort() bool {
 	if s.cancelDial != nil {
 		s.cancelDial()
 	}
-	s.mu.Lock()
+	s.deadlineMu.Lock()
 	conn := s.local
-	s.mu.Unlock()
+	s.deadlineMu.Unlock()
 	if conn != nil {
 		abortConn(conn)
 	}
@@ -163,12 +310,16 @@ func (s *muxStream) abort() bool {
 func (s *muxStream) transportClosed() {
 	s.transportGone.Store(true)
 	s.mu.Lock()
-	fin, conn := s.fin, s.local
+	fin := s.fin
 	s.mu.Unlock()
 	if !fin {
 		s.abort()
-	} else if conn != nil {
-		_ = conn.SetReadDeadline(time.Now())
+	} else {
+		s.deadlineMu.Lock()
+		if s.local != nil {
+			_ = s.local.SetReadDeadline(time.Now())
+		}
+		s.deadlineMu.Unlock()
 	}
 }
 
@@ -221,7 +372,7 @@ func (s *muxStream) receive(ac *AEADFrameConn, ft byte, data []byte) {
 			_ = ac.WriteControlFrame(FrameTypeStreamReset, encodeStreamFrame(s.id, nil))
 		}
 	case FrameTypeStreamClose:
-		s.finish()
+		s.onPeerFIN()
 	case FrameTypeStreamReset:
 		s.abort()
 	}
@@ -231,15 +382,6 @@ func (s *muxStream) receive(ac *AEADFrameConn, ft byte, data []byte) {
 // preceding FIN. An explicit reset interrupts even a blocked local Write.
 // Returns (receivedBytes, transferDurationFromFirstRecv, err).
 func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Duration) (int64, time.Duration, error) {
-	s.mu.Lock()
-	s.local = local
-	s.mu.Unlock()
-	if s.aborted.Load() {
-		abortConn(local)
-		return 0, 0, ErrStreamReset
-	}
-
-	s.touch()
 	halfCloseGrace := defaultHalfCloseGrace
 	if timeout > 0 && timeout < halfCloseGrace {
 		halfCloseGrace = timeout
@@ -248,36 +390,35 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 	if timeout > 0 && timeout < closeWriteDrain {
 		closeWriteDrain = timeout
 	}
+	s.deadlineMu.Lock()
+	s.local = local
+	s.halfCloseGrace = halfCloseGrace
+	s.closeWriteDrain = closeWriteDrain
+	s.deadlineMu.Unlock()
+	if s.aborted.Load() {
+		abortConn(local)
+		return 0, 0, ErrStreamReset
+	}
+
+	s.touch()
 
 	sent := make(chan struct{})
 	var sentFIN bool // read only after the sender closes sent
 	go func() {
 		defer func() {
-			if s.writingLocal.Load() && !s.aborted.Load() {
-				_ = local.SetWriteDeadline(time.Now().Add(closeWriteDrain))
-			}
+			s.onSenderDone()
 			close(sent)
 		}()
 		buf := make([]byte, AdaptiveBulkMaxPayload-streamIDSize)
 		for {
 			// Single-owner FIN invariant: sender is the ONLY goroutine that emits
-			// FrameTypeStreamData or FrameTypeStreamClose. Recompute the read
-			// deadline on every iteration so activity after peerFin never resets
-			// back to the full IOTimeout (P0-1).
-			readTimeout := timeout
-			if s.peerFin.Load() {
-				if s.isUDP {
+			// FrameTypeStreamData or FrameTypeStreamClose. Recompute and apply
+			// the read deadline under deadlineMu so activity or concurrent peer
+			// FIN never resets back to full IOTimeout (Wave 1.1 P1-2).
+			if s.armReadDeadline(timeout) {
+				if s.idleExpired.Load() || (s.isUDP && s.peerFin.Load()) {
 					sentFIN = s.sendLocalFIN(ac)
-					return
 				}
-				readTimeout = halfCloseGrace
-			}
-			_ = local.SetReadDeadline(time.Now().Add(readTimeout))
-			if s.transportGone.Load() || s.aborted.Load() {
-				return
-			}
-			if s.idleExpired.Load() {
-				sentFIN = s.sendLocalFIN(ac)
 				return
 			}
 			n, err := local.Read(buf)
@@ -312,7 +453,7 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 					return
 				}
 				if s.peerFin.Load() {
-					if s.isUDP || s.idle() >= halfCloseGrace {
+					if s.isUDP || (s.idle() >= halfCloseGrace && s.peerFinElapsed() >= halfCloseGrace) {
 						sentFIN = s.sendLocalFIN(ac)
 						return
 					}
@@ -354,9 +495,8 @@ drain:
 	for {
 		select {
 		case <-sentCh:
-			// Sender already exited (upstream EOF/RST, peerFin timeout, or idle
-			// expiry). Only wait halfCloseGrace for the peer to finish sending or
-			// echo StreamClose so half-closed streams never pin FDs / targets.
+			// Sender already exited. Always start the half-close grace window
+			// from NOW (sentClosedAt), NOT from pre-FIN idle (Wave 1.1 P1-1).
 			sentCh = nil
 			sentClosed = true
 			sentClosedAt = time.Now()
@@ -364,18 +504,7 @@ drain:
 			if s.isUDP && closeWriteDrain < waitWindow {
 				waitWindow = closeWriteDrain
 			}
-			if s.idleExpired.Load() {
-				resetTimer(waitWindow)
-				continue
-			}
-			rem := waitWindow - s.idle()
-			if rem <= 0 {
-				if !s.peerFin.Load() && !s.aborted.Load() {
-					s.reset(ac)
-				}
-				break drain
-			}
-			resetTimer(rem)
+			resetTimer(waitWindow)
 		case data, ok := <-s.recvCh:
 			if s.aborted.Load() {
 				break drain
@@ -390,7 +519,9 @@ drain:
 					if err := tc.CloseWrite(); err != nil {
 						s.reset(ac)
 					} else if !sentClosed {
+						s.deadlineMu.Lock()
 						_ = local.SetReadDeadline(time.Now().Add(halfCloseGrace))
+						s.deadlineMu.Unlock()
 					}
 				} else {
 					s.transportGone.Store(true)
@@ -405,17 +536,9 @@ drain:
 			if sentClosed {
 				sentClosedAt = time.Now()
 			}
-			writeTimeout := timeout
-			s.mu.Lock()
-			peerDone := s.fin
-			s.mu.Unlock()
-			if sentClosed || s.idleExpired.Load() || s.peerFin.Load() || peerDone {
-				writeTimeout = closeWriteDrain
-			}
-			s.writingLocal.Store(true)
-			_ = local.SetWriteDeadline(time.Now().Add(writeTimeout))
+			s.armWriteDeadline(timeout, sentClosed)
 			n, err := local.Write(data)
-			s.writingLocal.Store(false)
+			s.endLocalWrite()
 			s.releaseBytes(len(data))
 			received += int64(n)
 			if err != nil || n != len(data) {
@@ -429,33 +552,29 @@ drain:
 		case <-timer.C:
 			// Also bound the wait for a response after the local read half ended.
 			// Only sender writes StreamClose (single-owner FIN); drain signals
-			// idleExpired and wakes sender via SetReadDeadline(time.Now()).
-			waitWindow := timeout
-			if sentClosed {
-				waitWindow = halfCloseGrace
-				if s.isUDP && closeWriteDrain < waitWindow {
-					waitWindow = closeWriteDrain
-				}
-			}
-			var rem time.Duration
-			if sentClosed && s.idleExpired.Load() {
-				rem = waitWindow - time.Since(sentClosedAt)
-			} else {
-				rem = waitWindow - s.idle()
-			}
-			if rem > 0 {
-				if !sentClosed && s.idleExpired.Load() {
-					_ = local.SetReadDeadline(time.Now())
-					resetTimer(closeWriteDrain)
+			// idleExpired and wakes sender via deadlineMu.
+			if !sentClosed {
+				rem := timeout - s.idle()
+				if rem > 0 {
+					if s.idleExpired.Load() {
+						s.signalIdleExpired()
+						resetTimer(closeWriteDrain)
+					} else {
+						resetTimer(rem)
+					}
 					continue
 				}
-				resetTimer(rem)
+				s.signalIdleExpired()
+				resetTimer(closeWriteDrain)
 				continue
 			}
-			if !sentClosed {
-				s.idleExpired.Store(true)
-				_ = local.SetReadDeadline(time.Now())
-				resetTimer(closeWriteDrain)
+			waitWindow := halfCloseGrace
+			if s.isUDP && closeWriteDrain < waitWindow {
+				waitWindow = closeWriteDrain
+			}
+			rem := waitWindow - time.Since(sentClosedAt)
+			if rem > 0 {
+				resetTimer(rem)
 				continue
 			}
 			// We are abandoning the stream without receiving peer FIN; send
@@ -667,16 +786,18 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer s.releaseTarget()
 			defer func() {
-				if !st.peerFin.Load() && !st.aborted.Load() && ctx.Err() == nil {
-					st.reset(ac)
-				}
 				st.finish()
 				st.releaseBytes(-1)
 				streamsMu.Lock()
 				delete(streams, streamID)
 				streamsMu.Unlock()
+				// Release target slot BEFORE any potentially blocking tunnel write
+				// (Wave 1.1 P1-4), and only send RST for established streams.
+				s.releaseTarget()
+				if st.established.Load() && !st.peerFin.Load() && !st.aborted.Load() && ctx.Err() == nil {
+					st.reset(ac)
+				}
 			}()
 
 			if isUDP {
@@ -698,6 +819,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 				if err := ac.WriteControlFrame(FrameTypeStreamOK, encodeStreamFrame(streamID, nil)); err != nil {
 					return
 				}
+				st.established.Store(true)
 				var udpWG sync.WaitGroup
 				udpWG.Add(1)
 				go func() {
@@ -730,6 +852,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 			if err := ac.WriteControlFrame(FrameTypeStreamOK, encodeStreamFrame(streamID, nil)); err != nil {
 				return
 			}
+			st.established.Store(true)
 			_, _, _ = st.relay(ac, upstream, s.cfg.IOTimeout)
 		}()
 	}
@@ -1027,7 +1150,7 @@ func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout 
 	m.mu.Unlock()
 
 	defer func() {
-		if !st.peerFin.Load() && !st.aborted.Load() && !m.isClosed() {
+		if st.established.Load() && !st.peerFin.Load() && !st.aborted.Load() && !m.isClosed() {
 			st.reset(m.ac)
 		}
 		st.finish()
@@ -1056,6 +1179,7 @@ func (m *MuxClientSession) relayWithDG(local net.Conn, target string, ioTimeout 
 			}
 			return false, ErrStreamReset
 		}
+		st.established.Store(true)
 	case <-timer.C:
 		st.reset(m.ac)
 		return false, ErrStreamReset

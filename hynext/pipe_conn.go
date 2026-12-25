@@ -15,12 +15,15 @@ type pipeAddr struct{}
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
+// pipeHalf is a bounded O(1) ring buffer with independent read/write shutdown
+// and reusable deadline timers.
 type pipeHalf struct {
 	mu          sync.Mutex
 	rCond       *sync.Cond
 	wCond       *sync.Cond
 	buf         []byte
-	cap         int
+	head        int
+	count       int
 	writeClosed bool
 	readClosed  bool
 	rDeadline   time.Time
@@ -33,7 +36,7 @@ func newPipeHalf(capacity int) *pipeHalf {
 	if capacity <= 0 {
 		capacity = defaultPipeBufSize
 	}
-	h := &pipeHalf{cap: capacity}
+	h := &pipeHalf{buf: make([]byte, capacity)}
 	h.rCond = sync.NewCond(&h.mu)
 	h.wCond = sync.NewCond(&h.mu)
 	return h
@@ -42,7 +45,11 @@ func newPipeHalf(capacity int) *pipeHalf {
 func (h *pipeHalf) read(p []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for len(h.buf) == 0 {
+	// Explicit CloseRead immediately prevents reading even buffered bytes (P2-3).
+	if h.readClosed {
+		return 0, net.ErrClosed
+	}
+	for h.count == 0 {
 		if h.readClosed {
 			return 0, net.ErrClosed
 		}
@@ -54,20 +61,29 @@ func (h *pipeHalf) read(p []byte) (int, error) {
 		}
 		h.rCond.Wait()
 	}
-	n := copy(p, h.buf)
-	if n == len(h.buf) {
-		h.buf = h.buf[:0]
-	} else {
-		rem := copy(h.buf, h.buf[n:])
-		h.buf = h.buf[:rem]
+	capLen := len(h.buf)
+	toRead := len(p)
+	if toRead > h.count {
+		toRead = h.count
 	}
+	first := capLen - h.head
+	if first > toRead {
+		first = toRead
+	}
+	copy(p[:first], h.buf[h.head:h.head+first])
+	if first < toRead {
+		copy(p[first:toRead], h.buf[:toRead-first])
+	}
+	h.head = (h.head + toRead) % capLen
+	h.count -= toRead
 	h.wCond.Broadcast()
-	return n, nil
+	return toRead, nil
 }
 
 func (h *pipeHalf) write(p []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	capLen := len(h.buf)
 	written := 0
 	for written < len(p) {
 		if h.writeClosed || h.readClosed {
@@ -76,7 +92,7 @@ func (h *pipeHalf) write(p []byte) (int, error) {
 		if !h.wDeadline.IsZero() && !time.Now().Before(h.wDeadline) {
 			return written, os.ErrDeadlineExceeded
 		}
-		avail := h.cap - len(h.buf)
+		avail := capLen - h.count
 		if avail <= 0 {
 			h.wCond.Wait()
 			continue
@@ -85,7 +101,16 @@ func (h *pipeHalf) write(p []byte) (int, error) {
 		if chunk > avail {
 			chunk = avail
 		}
-		h.buf = append(h.buf, p[written:written+chunk]...)
+		tail := (h.head + h.count) % capLen
+		first := capLen - tail
+		if first > chunk {
+			first = chunk
+		}
+		copy(h.buf[tail:tail+first], p[written:written+first])
+		if first < chunk {
+			copy(h.buf[:chunk-first], p[written+first:written+chunk])
+		}
+		h.count += chunk
 		written += chunk
 		h.rCond.Broadcast()
 	}
@@ -98,7 +123,9 @@ func (h *pipeHalf) closeWrite() {
 		h.writeClosed = true
 		if h.wTimer != nil {
 			h.wTimer.Stop()
-			h.wTimer = nil
+		}
+		if h.rTimer != nil {
+			h.rTimer.Stop()
 		}
 		h.rCond.Broadcast()
 		h.wCond.Broadcast()
@@ -112,28 +139,13 @@ func (h *pipeHalf) closeRead() {
 		h.readClosed = true
 		if h.rTimer != nil {
 			h.rTimer.Stop()
-			h.rTimer = nil
+		}
+		if h.wTimer != nil {
+			h.wTimer.Stop()
 		}
 		h.rCond.Broadcast()
 		h.wCond.Broadcast()
 	}
-	h.mu.Unlock()
-}
-
-func (h *pipeHalf) closeBoth() {
-	h.mu.Lock()
-	h.readClosed = true
-	h.writeClosed = true
-	if h.rTimer != nil {
-		h.rTimer.Stop()
-		h.rTimer = nil
-	}
-	if h.wTimer != nil {
-		h.wTimer.Stop()
-		h.wTimer = nil
-	}
-	h.rCond.Broadcast()
-	h.wCond.Broadcast()
 	h.mu.Unlock()
 }
 
@@ -142,18 +154,19 @@ func (h *pipeHalf) setReadDeadline(t time.Time) {
 	h.rDeadline = t
 	if h.rTimer != nil {
 		h.rTimer.Stop()
-		h.rTimer = nil
 	}
-	if !t.IsZero() {
+	if !t.IsZero() && !h.readClosed {
 		d := time.Until(t)
-		if d <= 0 {
-			h.rCond.Broadcast()
-		} else {
-			h.rTimer = time.AfterFunc(d, func() {
-				h.mu.Lock()
-				h.rCond.Broadcast()
-				h.mu.Unlock()
-			})
+		if d > 0 {
+			if h.rTimer == nil {
+				h.rTimer = time.AfterFunc(d, func() {
+					h.mu.Lock()
+					h.rCond.Broadcast()
+					h.mu.Unlock()
+				})
+			} else {
+				h.rTimer.Reset(d)
+			}
 		}
 	}
 	h.rCond.Broadcast()
@@ -165,18 +178,19 @@ func (h *pipeHalf) setWriteDeadline(t time.Time) {
 	h.wDeadline = t
 	if h.wTimer != nil {
 		h.wTimer.Stop()
-		h.wTimer = nil
 	}
-	if !t.IsZero() {
+	if !t.IsZero() && !h.writeClosed && !h.readClosed {
 		d := time.Until(t)
-		if d <= 0 {
-			h.wCond.Broadcast()
-		} else {
-			h.wTimer = time.AfterFunc(d, func() {
-				h.mu.Lock()
-				h.wCond.Broadcast()
-				h.mu.Unlock()
-			})
+		if d > 0 {
+			if h.wTimer == nil {
+				h.wTimer = time.AfterFunc(d, func() {
+					h.mu.Lock()
+					h.wCond.Broadcast()
+					h.mu.Unlock()
+				})
+			} else {
+				h.wTimer.Reset(d)
+			}
 		}
 	}
 	h.wCond.Broadcast()

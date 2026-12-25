@@ -239,8 +239,7 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 			readyCh <- rerr
 		}
 		_ = relayConn.Close()
-		cancel()
-		pc.inRing.Close()
+		_ = pc.Close()
 	}()
 
 	select {
@@ -294,41 +293,15 @@ func (p *outboundPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		wake := p.rWakeCh
 		p.mu.Unlock()
 
-		if !dl.IsZero() && !time.Now().Before(dl) {
-			return 0, nil, os.ErrDeadlineExceeded
-		}
-
-		var readCtx context.Context
-		var cancelRead context.CancelFunc
-		if !dl.IsZero() {
-			readCtx, cancelRead = context.WithDeadline(p.ctx, dl)
-		} else {
-			readCtx, cancelRead = context.WithCancel(p.ctx)
-		}
-		go func(w <-chan struct{}, c context.Context, cancel context.CancelFunc) {
-			select {
-			case <-w:
-				cancel()
-			case <-c.Done():
-			}
-		}(wake, readCtx, cancelRead)
-
-		frame, ok := p.inRing.Pop(readCtx)
-		cancelRead()
-		if !ok {
+		frame, wokeByDeadline, err := p.inRing.PopWait(p.ctx, dl, wake)
+		if err != nil {
 			if p.closed.Load() || p.ctx.Err() != nil {
 				return 0, nil, net.ErrClosed
 			}
-			select {
-			case <-wake:
-				// Deadline changed while waiting; re-evaluate immediately.
-				continue
-			default:
-			}
-			if errors.Is(readCtx.Err(), context.DeadlineExceeded) {
-				return 0, nil, os.ErrDeadlineExceeded
-			}
-			return 0, nil, net.ErrClosed
+			return 0, nil, err
+		}
+		if wokeByDeadline {
+			continue
 		}
 		addrStr, data, err := decodeUDPFrame(frame)
 		if err != nil {
@@ -347,8 +320,14 @@ func (p *outboundPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if p.closed.Load() {
+	if p.closed.Load() || p.ctx.Err() != nil {
 		return 0, net.ErrClosed
+	}
+	p.mu.Lock()
+	dl := p.wDeadline
+	p.mu.Unlock()
+	if !dl.IsZero() && !time.Now().Before(dl) {
+		return 0, os.ErrDeadlineExceeded
 	}
 	frame, err := encodeUDPFrame(addr.String(), b)
 	if err != nil {
@@ -365,25 +344,29 @@ func (p *outboundPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	}
 
 	p.writeMu.Lock()
-	if p.closed.Load() {
+	if p.closed.Load() || p.ctx.Err() != nil {
 		p.writeMu.Unlock()
 		return 0, net.ErrClosed
 	}
 	p.mu.Lock()
-	dl := p.wDeadline
+	dl = p.wDeadline
 	p.mu.Unlock()
-	_ = p.stream.SetWriteDeadline(dl)
+	if !dl.IsZero() && !time.Now().Before(dl) {
+		p.writeMu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
+	// Do NOT overwrite stream write deadline with a stale snapshot; SetWriteDeadline
+	// applies deadline updates directly under p.mu.
 	partial, werr := writeFullUDPFrame(p.stream, frame)
+	if werr != nil && (partial || !isTimeoutErr(werr)) {
+		// Close BEFORE releasing writeMu so no concurrent WriteTo can append onto
+		// a partially written / corrupted byte stream (Wave 1.1 P0-1).
+		// Close() never acquires writeMu.
+		_ = p.Close()
+	}
 	p.writeMu.Unlock()
 
 	if werr != nil {
-		// Never allow subsequent datagrams onto a partially written frame stream.
-		if partial || !isTimeoutErr(werr) {
-			_ = p.Close()
-		}
-		if p.closed.Load() {
-			return 0, net.ErrClosed
-		}
 		return 0, werr
 	}
 	if p.touch != nil {
@@ -399,7 +382,7 @@ func (p *outboundPacketConn) Close() error {
 		p.mu.Lock()
 		p.wakeReadersLocked()
 		p.mu.Unlock()
-		p.inRing.Close()
+		p.inRing.CloseAndDrain()
 		_ = p.stream.Close()
 	})
 	return nil
@@ -414,8 +397,8 @@ func (p *outboundPacketConn) SetDeadline(t time.Time) error {
 	p.rDeadline = t
 	p.wDeadline = t
 	p.wakeReadersLocked()
-	p.mu.Unlock()
 	_ = p.stream.SetWriteDeadline(t)
+	p.mu.Unlock()
 	return nil
 }
 
@@ -430,7 +413,7 @@ func (p *outboundPacketConn) SetReadDeadline(t time.Time) error {
 func (p *outboundPacketConn) SetWriteDeadline(t time.Time) error {
 	p.mu.Lock()
 	p.wDeadline = t
-	p.mu.Unlock()
 	_ = p.stream.SetWriteDeadline(t)
+	p.mu.Unlock()
 	return nil
 }

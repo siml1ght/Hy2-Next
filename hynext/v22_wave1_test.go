@@ -369,11 +369,12 @@ func TestWave1_SingleOwnerFINNoDataAfterFIN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var dataAfterFIN, finCount atomic.Int32
+	var dataAfterFIN atomic.Int32
+	var finMu sync.Mutex
+	finPerStream := make(map[uint32]int)
 	doneRead := make(chan struct{})
 	go func() {
 		defer close(doneRead)
-		sawFIN := make(map[uint32]bool)
 		for {
 			ft, p, _, rerr := sAC.ReadFrame()
 			if rerr != nil {
@@ -385,17 +386,22 @@ func TestWave1_SingleOwnerFINNoDataAfterFIN(t *testing.T) {
 			}
 			switch ft {
 			case FrameTypeStreamClose:
-				finCount.Add(1)
-				sawFIN[sid] = true
+				finMu.Lock()
+				finPerStream[sid]++
+				finMu.Unlock()
 			case FrameTypeStreamData:
-				if sawFIN[sid] {
+				finMu.Lock()
+				saw := finPerStream[sid] > 0
+				finMu.Unlock()
+				if saw {
 					dataAfterFIN.Add(1)
 				}
 			}
 		}
 	}()
 
-	for i := range 20 {
+	const streams = 20
+	for i := range streams {
 		app, local := halfClosePipe()
 		st := newMuxStream(uint32(i + 1))
 		st.burstSmear = true
@@ -416,8 +422,13 @@ func TestWave1_SingleOwnerFINNoDataAfterFIN(t *testing.T) {
 	if n := dataAfterFIN.Load(); n > 0 {
 		t.Fatalf("observed %d DATA frames after FIN", n)
 	}
-	if finCount.Load() == 0 {
-		t.Fatal("expected at least one FIN")
+	finMu.Lock()
+	defer finMu.Unlock()
+	for i := range streams {
+		sid := uint32(i + 1)
+		if got := finPerStream[sid]; got != 1 {
+			t.Fatalf("stream %d: expected exactly 1 FIN, got %d", sid, got)
+		}
 	}
 }
 
@@ -746,14 +757,15 @@ func TestWave1_BurstSmearRespectsCumulativePaddingBudgetOnWarmedTunnel(t *testin
 	<-done
 
 	wire := totalBodyBytes.Load()
+	payloadGot := totalPayloadBytes.Load()
 	pad := totalPadBytes.Load()
 	maxAllowedPad := (uint64(streamSize) * 10) / 100
 	t.Logf("warmed-tunnel 12 KiB smear: wire=%d payload=%d pad=%d (budget<=%d)",
-		wire, totalPayloadBytes.Load(), pad, maxAllowedPad)
-	if pad > maxAllowedPad+128 {
-		t.Fatalf("cumulative padding %d exceeded 10%% budget %d", pad, maxAllowedPad)
+		wire, payloadGot, pad, maxAllowedPad)
+	if payloadGot != streamSize {
+		t.Fatalf("payload mismatch: got %d want %d", payloadGot, streamSize)
 	}
-	if wire > 20*1024 {
-		t.Fatalf("warmed-tunnel burst-smear bloated 12 KiB stream to %d bytes", wire)
+	if pad > maxAllowedPad {
+		t.Fatalf("cumulative padding %d exceeded 10%% budget %d", pad, maxAllowedPad)
 	}
 }
