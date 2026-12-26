@@ -582,3 +582,191 @@ func BenchmarkObfsV3RoundTrip1250(b *testing.B) {
 		}
 	}
 }
+
+func TestV24_FixedDTLSModeConcurrentReadWriteNoRace(t *testing.T) {
+	psk := []byte("v24-fixed-dtls-race-psk-0123456789abcdef")
+	sRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sRaw.Close()
+	cRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRaw.Close()
+
+	sObfs := NewObfsPacketConn(sRaw, psk)
+	sObfs.SetMode(ObfsModeDTLS) // peerModes starts nil
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 2048)
+		for {
+			if _, _, rerr := sObfs.ReadFrom(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cObfs := NewObfsPacketConn(cRaw, psk)
+		cObfs.SetMode(ObfsModeDTLS)
+		for i := 0; i < 20; i++ {
+			ch, _, err := buildDTLSClientHello(cObfs.computeMAC16)
+			if err != nil {
+				t.Errorf("buildDTLSClientHello: %v", err)
+				return
+			}
+			_, _ = cRaw.WriteTo(ch, sRaw.LocalAddr())
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		payload := bytes.Repeat([]byte{0x42}, 32)
+		for i := 0; i < 40; i++ {
+			if _, err := sObfs.WriteTo(payload, cRaw.LocalAddr()); err != nil {
+				t.Errorf("WriteTo: %v", err)
+				return
+			}
+			time.Sleep(500 * time.Microsecond)
+		}
+	}()
+	wg.Wait()
+	_ = sRaw.Close()
+	<-readDone
+}
+
+type trackingDeadlinePC struct {
+	net.PacketConn
+	mu          sync.Mutex
+	lastReadDL  time.Time
+	onReadFirst func()
+	fired       bool
+}
+
+func (p *trackingDeadlinePC) SetReadDeadline(t time.Time) error {
+	p.mu.Lock()
+	p.lastReadDL = t
+	p.mu.Unlock()
+	return p.PacketConn.SetReadDeadline(t)
+}
+
+func (p *trackingDeadlinePC) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := p.PacketConn.ReadFrom(b)
+	if err == nil && p.onReadFirst != nil {
+		p.mu.Lock()
+		first := !p.fired
+		p.fired = true
+		p.mu.Unlock()
+		if first {
+			p.onReadFirst()
+		}
+	}
+	return n, addr, err
+}
+
+func TestV24_PerformDTLSHandshakeCancelAndDeadlineClean(t *testing.T) {
+	psk := []byte("v24-dtls-cancel-dl-psk-0123456789abcdef")
+
+	// 1. Successful handshake must leave ReadDeadline cleared even if ctx cancels concurrently.
+	sRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sRaw.Close()
+	sObfs := NewObfsPacketConn(sRaw, psk)
+	sObfs.SetMode(ObfsModeAuto)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := sObfs.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	cRaw, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRaw.Close()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	track1 := &trackingDeadlinePC{
+		PacketConn: cRaw,
+		onReadFirst: func() {
+			cancel1()
+			time.Sleep(5 * time.Millisecond)
+		},
+	}
+	cObfs1 := NewObfsPacketConn(track1, psk)
+	cObfs1.SetMode(ObfsModeDTLS)
+	if err := cObfs1.PerformDTLSHandshake(ctx1, sRaw.LocalAddr()); err != nil {
+		cancel1()
+		t.Fatalf("expected successful handshake, got %v", err)
+	}
+	cancel1()
+	track1.mu.Lock()
+	dl := track1.lastReadDL
+	track1.mu.Unlock()
+	if !dl.IsZero() {
+		t.Fatalf("expected ReadDeadline cleared (zero) after handshake, got %v", dl)
+	}
+	_ = sRaw.Close()
+	<-srvDone
+
+	// 2. Cancelling ctx while foreign UDP noise arrives must return promptly (<150ms), not wait +400ms.
+	noiseSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noiseSrv.Close()
+	cRaw2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRaw2.Close()
+
+	stopNoise := make(chan struct{})
+	noiseDone := make(chan struct{})
+	go func() {
+		defer close(noiseDone)
+		garbage := []byte("foreign-udp-noise-packet")
+		for {
+			select {
+			case <-stopNoise:
+				return
+			default:
+				_, _ = noiseSrv.WriteTo(garbage, cRaw2.LocalAddr())
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel2()
+	}()
+	cObfs2 := NewObfsPacketConn(cRaw2, psk)
+	cObfs2.SetMode(ObfsModeDTLS)
+	start := time.Now()
+	herr := cObfs2.PerformDTLSHandshake(ctx2, noiseSrv.LocalAddr())
+	elapsed := time.Since(start)
+	close(stopNoise)
+	<-noiseDone
+
+	if !errors.Is(herr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", herr)
+	}
+	if elapsed > 150*time.Millisecond {
+		t.Fatalf("PerformDTLSHandshake took %v after cancel (expected <150ms)", elapsed)
+	}
+}

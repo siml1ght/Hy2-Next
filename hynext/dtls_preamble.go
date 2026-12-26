@@ -20,9 +20,9 @@ const (
 	dtlsHandshakeTypeServerHello byte = 0x02
 
 	dtlsReplayRingSize    = 1024
-	dtlsFinishedFragLen   = 40 // 8B explicit nonce + 16B body + 16B tag
+	dtlsFinishedFragLen   = 48 // 8B explicit nonce + 12B DTLS hs hdr + 12B verify_data + 16B GCM tag
 	dtlsClientFinishedLen = 14 + 13 + dtlsFinishedFragLen
-	dtlsServerFlightLen   = 89 + 14 + (13 + dtlsFinishedFragLen) // 156 bytes
+	dtlsServerFlightLen   = 89 + 14 + (13 + dtlsFinishedFragLen) // 164 bytes (< 167 B min ClientHello)
 	dtlsClientHelloMinLen = 63
 	dtlsClientHelloMaxLen = 512
 	dtlsHandshakeTimeout  = 1200 * time.Millisecond
@@ -227,7 +227,7 @@ func buildDTLSServerFlight(clientRand [16]byte, macFn func(label string, parts .
 	writeDTLSRecordHeader(pkt[89:102], dtlsContentTypeChangeCipherSpec, 0, 1, 1)
 	pkt[102] = 0x01
 
-	// Record 3: Encrypted Finished (53 B: epoch=1, seq=0, len=40)
+	// Record 3: Encrypted Finished (61 B: epoch=1, seq=0, len=48)
 	writeDTLSRecordHeader(pkt[103:116], dtlsContentTypeHandshake, 1, 0, dtlsFinishedFragLen)
 	if _, err := io.ReadFull(rand.Reader, pkt[116:dtlsServerFlightLen]); err != nil {
 		return nil, err
@@ -265,7 +265,7 @@ func verifyDTLSServerFlight(pkt []byte, clientRand [16]byte, macFn func(label st
 		binary.BigEndian.Uint16(pkt[100:102]) != 1 || pkt[102] != 0x01 {
 		return false
 	}
-	// Record 3: Encrypted Finished (epoch=1, seq=0, len=40)
+	// Record 3: Encrypted Finished (epoch=1, seq=0, len=48)
 	if pkt[103] != dtlsContentTypeHandshake || pkt[104] != dtlsVersion12Major || pkt[105] != dtlsVersion12Minor {
 		return false
 	}
@@ -280,13 +280,14 @@ func buildDTLSClientFinished(macFn func(label string, parts ...[]byte) [16]byte)
 	// Record 1: ChangeCipherSpec (14 B)
 	writeDTLSRecordHeader(pkt[0:13], dtlsContentTypeChangeCipherSpec, 0, 1, 1)
 	pkt[13] = 0x01
-	// Record 2: Encrypted Finished (53 B: 13 hdr + 24 random + 16 MAC)
+	// Record 2: Encrypted Finished (61 B: 13 hdr + 32 random + 16 MAC)
+	const macOff = dtlsClientFinishedLen - 16
 	writeDTLSRecordHeader(pkt[14:27], dtlsContentTypeHandshake, 1, 0, dtlsFinishedFragLen)
-	if _, err := io.ReadFull(rand.Reader, pkt[27:51]); err != nil {
+	if _, err := io.ReadFull(rand.Reader, pkt[27:macOff]); err != nil {
 		return nil, err
 	}
-	tag := macFn("hynext-dtls-fin-v1", pkt[14:27], pkt[27:51])
-	copy(pkt[51:dtlsClientFinishedLen], tag[:])
+	tag := macFn("hynext-dtls-fin-v1", pkt[14:27], pkt[27:macOff])
+	copy(pkt[macOff:dtlsClientFinishedLen], tag[:])
 	return pkt, nil
 }
 
@@ -306,8 +307,9 @@ func verifyDTLSClientFinished(pkt []byte, macFn func(label string, parts ...[]by
 	if binary.BigEndian.Uint16(pkt[17:19]) != 1 || binary.BigEndian.Uint16(pkt[25:27]) != dtlsFinishedFragLen {
 		return false
 	}
-	expected := macFn("hynext-dtls-fin-v1", pkt[14:27], pkt[27:51])
-	return hmac.Equal(pkt[51:dtlsClientFinishedLen], expected[:])
+	const macOff = dtlsClientFinishedLen - 16
+	expected := macFn("hynext-dtls-fin-v1", pkt[14:27], pkt[27:macOff])
+	return hmac.Equal(pkt[macOff:dtlsClientFinishedLen], expected[:])
 }
 
 func sameDTLSPeer(a, b net.Addr, allowPortHop bool) bool {
@@ -334,12 +336,23 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 	hsCtx, cancel := context.WithTimeout(ctx, dtlsHandshakeTimeout)
 	defer cancel()
 
+	var dlMu sync.Mutex
+	done := false
 	stopCancel := context.AfterFunc(hsCtx, func() {
-		_ = o.PacketConn.SetReadDeadline(time.Now())
+		dlMu.Lock()
+		if !done {
+			_ = o.PacketConn.SetReadDeadline(time.Now())
+		}
+		dlMu.Unlock()
 	})
-	defer stopCancel()
 	defer func() {
+		dlMu.Lock()
+		done = true
+		dlMu.Unlock()
+		stopCancel()
+		dlMu.Lock()
 		_ = o.PacketConn.SetReadDeadline(time.Time{})
+		dlMu.Unlock()
 	}()
 
 	target := o.hopWriteAddr(remoteAddr)
@@ -363,7 +376,16 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 			attemptDL = dl
 		}
 		for {
+			dlMu.Lock()
+			if hsCtx.Err() != nil {
+				dlMu.Unlock()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return errors.New("hynext: dtls preamble handshake timed out")
+			}
 			_ = o.PacketConn.SetReadDeadline(attemptDL)
+			dlMu.Unlock()
 			n, from, rerr := o.PacketConn.ReadFrom(buf)
 			if rerr != nil {
 				if ctx.Err() != nil {

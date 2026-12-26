@@ -638,7 +638,7 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		wireMode = obfsModeSTUNInt
 	case obfsModeDTLSInt:
 		wireMode = obfsModeDTLSInt
-		if o.peerModes != nil && addr != nil {
+		if addr != nil {
 			o.peerMu.RLock()
 			e := o.peerModes[addr.String()]
 			o.peerMu.RUnlock()
