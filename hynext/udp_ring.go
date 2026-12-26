@@ -20,6 +20,16 @@ const (
 	defaultUDPRingCap           = 256
 	datagramSeqSize             = 8
 	defaultMaxDatagramWireBytes = 1150
+
+	// Unreliable UDP fragmentation over QUIC DATAGRAM (negotiated via CapUDPFrag).
+	// Sentinel 0x0000 is disjoint from valid udpFrame addrLen (1..260).
+	dgFragSentinel   uint16 = 0x0000
+	dgFragHdrSize           = 9 // sentinel(2) + msgID(4) + fragID(1) + fragCount(1) + reserved(1)
+	dgMaxFrags              = 64
+	dgMaxFragChunk          = 1400
+	dgFragTTL               = 250 * time.Millisecond
+	dgMaxReasmPerMux        = 128
+	dgMaxReasmBytes         = 2 << 20 // 2 MiB hard cap per mux session
 )
 
 var (
@@ -664,8 +674,24 @@ func isInteractiveUDPFrame(frame []byte) bool {
 	return dataLen <= defaultInteractiveDatagramMaxBytes
 }
 
+type fragKey struct {
+	streamID uint32
+	msgID    uint32
+}
+
+type fragEntry struct {
+	createdAt  time.Time
+	fragCount  uint8
+	received   int
+	totalBytes int
+	chunks     [][]byte
+}
+
 // datagramMux multiplexes unreliable RFC 9221 QUIC DATAGRAM frames across
 // logical UDP stream IDs using [streamID(4)][udpFrame] inside DatagramAEAD.
+// When CapUDPFrag is negotiated, oversized UDP frames (e.g. 1150-1200 B Discord
+// video RTP) are fragmented directly across unreliable DATAGRAMs to avoid
+// stream fallback head-of-line blocking.
 // Outgoing sends are decoupled through a bounded priority send queue so callers
 // (and Close) never block on quic-go's finite datagram queue.
 type datagramMux struct {
@@ -674,12 +700,21 @@ type datagramMux struct {
 
 	sendRing           *dgSendQueue
 	maxWireBytes       atomic.Int32
+	fragEnabled        atomic.Bool
+	nextFragMsgID      atomic.Uint32
 	sendOnce           sync.Once
 	sendDone           chan struct{}
 	sendErrors         atomic.Uint64
 	sendTooLarge       atomic.Uint64
 	expiredInteractive atomic.Uint64
 	skippedClosed      atomic.Uint64
+	fragsSent          atomic.Uint64
+	fragsReassembled   atomic.Uint64
+	fragsDropped       atomic.Uint64
+
+	reasmMu    sync.Mutex
+	reasm      map[fragKey]*fragEntry
+	reasmBytes int
 
 	mu      sync.RWMutex
 	streams map[uint32]*udpRingQueue
@@ -696,6 +731,16 @@ func newDatagramMux(conn DatagramConn, aead *DatagramAEAD) *datagramMux {
 	}
 	m.maxWireBytes.Store(defaultMaxDatagramWireBytes)
 	return m
+}
+
+// SetFragEnabled enables unreliable UDP fragmentation across QUIC DATAGRAMs.
+func (m *datagramMux) SetFragEnabled(enabled bool) {
+	m.fragEnabled.Store(enabled)
+}
+
+// FragStats returns (fragsSent, fragsReassembled, fragsDropped).
+func (m *datagramMux) FragStats() (sent, reassembled, dropped uint64) {
+	return m.fragsSent.Load(), m.fragsReassembled.Load(), m.fragsDropped.Load()
 }
 
 // SendDone returns a channel that closes when sendLoop has exited (or
@@ -747,6 +792,21 @@ func (m *datagramMux) unregister(streamID uint32) {
 	if ok {
 		q.Close()
 	}
+	m.purgeStreamFragments(streamID)
+}
+
+func (m *datagramMux) purgeStreamFragments(streamID uint32) {
+	m.reasmMu.Lock()
+	for k, e := range m.reasm {
+		if k.streamID == streamID {
+			m.reasmBytes -= e.totalBytes
+			delete(m.reasm, k)
+		}
+	}
+	if m.reasmBytes < 0 {
+		m.reasmBytes = 0
+	}
+	m.reasmMu.Unlock()
 }
 
 func (m *datagramMux) send(streamID uint32, frame []byte) error {
@@ -756,22 +816,173 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 	if closed {
 		return ErrMuxClosed
 	}
+	maxWire := int(m.maxWireBytes.Load())
 	wireLen := datagramSeqSize + streamIDSize + len(frame) + GCMTagSize
-	if wireLen > int(m.maxWireBytes.Load()) {
+	if wireLen <= maxWire {
+		plain := make([]byte, streamIDSize+len(frame))
+		binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
+		copy(plain[streamIDSize:], frame)
+		if !m.sendRing.Push(dgSendItem{
+			streamID:    streamID,
+			enqueuedAt:  time.Now(),
+			interactive: isInteractiveUDPFrame(frame),
+			plain:       plain,
+		}) {
+			return ErrMuxClosed
+		}
+		return nil
+	}
+	if !m.fragEnabled.Load() {
 		return ErrDatagramTooLarge
 	}
-	plain := make([]byte, streamIDSize+len(frame))
-	binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
-	copy(plain[streamIDSize:], frame)
-	if !m.sendRing.Push(dgSendItem{
-		streamID:    streamID,
-		enqueuedAt:  time.Now(),
-		interactive: isInteractiveUDPFrame(frame),
-		plain:       plain,
-	}) {
-		return ErrMuxClosed
+	maxChunk := maxWire - (datagramSeqSize + streamIDSize + dgFragHdrSize + GCMTagSize)
+	if maxChunk < 64 {
+		return ErrDatagramTooLarge
+	}
+	fragCount := (len(frame) + maxChunk - 1) / maxChunk
+	if fragCount < 2 || fragCount > dgMaxFrags {
+		return ErrDatagramTooLarge
+	}
+	msgID := m.nextFragMsgID.Add(1)
+	interactive := isInteractiveUDPFrame(frame)
+	now := time.Now()
+	for i := 0; i < fragCount; i++ {
+		start := i * maxChunk
+		end := start + maxChunk
+		if end > len(frame) {
+			end = len(frame)
+		}
+		chunk := frame[start:end]
+		plain := make([]byte, streamIDSize+dgFragHdrSize+len(chunk))
+		binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
+		off := streamIDSize
+		binary.BigEndian.PutUint16(plain[off:off+2], dgFragSentinel)
+		binary.BigEndian.PutUint32(plain[off+2:off+6], msgID)
+		plain[off+6] = byte(i)
+		plain[off+7] = byte(fragCount)
+		plain[off+8] = 0
+		copy(plain[off+dgFragHdrSize:], chunk)
+		if !m.sendRing.Push(dgSendItem{
+			streamID:    streamID,
+			enqueuedAt:  now,
+			interactive: interactive,
+			plain:       plain,
+		}) {
+			return ErrMuxClosed
+		}
+		m.fragsSent.Add(1)
 	}
 	return nil
+}
+
+func (m *datagramMux) handleFragment(streamID uint32, body []byte) ([]byte, bool) {
+	if len(body) <= dgFragHdrSize {
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
+	msgID := binary.BigEndian.Uint32(body[2:6])
+	fragID := body[6]
+	fragCount := body[7]
+	if fragCount < 2 || fragCount > dgMaxFrags || fragID >= fragCount {
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
+	chunk := body[dgFragHdrSize:]
+	if len(chunk) == 0 || len(chunk) > dgMaxFragChunk {
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
+	if !m.isStreamActive(streamID) {
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
+
+	now := time.Now()
+	key := fragKey{streamID: streamID, msgID: msgID}
+
+	m.reasmMu.Lock()
+	if m.reasm == nil {
+		m.reasm = make(map[fragKey]*fragEntry, 16)
+	}
+	if len(m.reasm) >= 32 || m.reasmBytes+len(chunk) > dgMaxReasmBytes {
+		for k, e := range m.reasm {
+			if now.Sub(e.createdAt) > dgFragTTL {
+				m.reasmBytes -= e.totalBytes
+				delete(m.reasm, k)
+				m.fragsDropped.Add(1)
+			}
+		}
+	}
+	entry, exists := m.reasm[key]
+	if !exists {
+		if len(m.reasm) >= dgMaxReasmPerMux || m.reasmBytes+len(chunk) > dgMaxReasmBytes {
+			// Evict oldest incomplete entry so fresh video frames keep flowing.
+			var oldestKey fragKey
+			var oldestAt time.Time
+			found := false
+			for k, e := range m.reasm {
+				if !found || e.createdAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = e.createdAt
+					found = true
+				}
+			}
+			if found {
+				m.reasmBytes -= m.reasm[oldestKey].totalBytes
+				delete(m.reasm, oldestKey)
+				m.fragsDropped.Add(1)
+			}
+			if len(m.reasm) >= dgMaxReasmPerMux || m.reasmBytes+len(chunk) > dgMaxReasmBytes {
+				m.reasmMu.Unlock()
+				m.fragsDropped.Add(1)
+				return nil, false
+			}
+		}
+		entry = &fragEntry{
+			createdAt: now,
+			fragCount: fragCount,
+			chunks:    make([][]byte, fragCount),
+		}
+		m.reasm[key] = entry
+	} else if entry.fragCount != fragCount {
+		m.reasmMu.Unlock()
+		m.fragsDropped.Add(1)
+		return nil, false
+	} else if now.Sub(entry.createdAt) > dgFragTTL {
+		m.reasmBytes -= entry.totalBytes
+		delete(m.reasm, key)
+		m.reasmMu.Unlock()
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
+	if entry.chunks[fragID] != nil {
+		// Duplicate fragment: ignore without double-counting.
+		m.reasmMu.Unlock()
+		return nil, false
+	}
+	cp := make([]byte, len(chunk))
+	copy(cp, chunk)
+	entry.chunks[fragID] = cp
+	entry.received++
+	entry.totalBytes += len(cp)
+	m.reasmBytes += len(cp)
+	if entry.received < int(entry.fragCount) {
+		m.reasmMu.Unlock()
+		return nil, false
+	}
+	// Complete frame: remove from table and assemble outside lock.
+	delete(m.reasm, key)
+	m.reasmBytes -= entry.totalBytes
+	total := entry.totalBytes
+	chunks := entry.chunks
+	m.reasmMu.Unlock()
+
+	full := make([]byte, 0, total)
+	for _, c := range chunks {
+		full = append(full, c...)
+	}
+	m.fragsReassembled.Add(1)
+	return full, true
 }
 
 // sendLoop drains sendRing onto the underlying QUIC DatagramConn. Closed-stream
@@ -821,6 +1032,13 @@ func (m *datagramMux) run(ctx context.Context) {
 		}
 		streamID := binary.BigEndian.Uint32(plain[0:streamIDSize])
 		frame := plain[streamIDSize:]
+		if len(frame) >= 2 && binary.BigEndian.Uint16(frame[0:2]) == dgFragSentinel {
+			var ok bool
+			frame, ok = m.handleFragment(streamID, frame)
+			if !ok {
+				continue
+			}
+		}
 
 		m.mu.RLock()
 		q := m.streams[streamID]
@@ -844,6 +1062,10 @@ func (m *datagramMux) close() {
 		delete(m.streams, id)
 	}
 	m.mu.Unlock()
+	m.reasmMu.Lock()
+	clear(m.reasm)
+	m.reasmBytes = 0
+	m.reasmMu.Unlock()
 	m.sendRing.CloseAndDrain()
 	// If run() never launched sendLoop, close sendDone now so waiters never hang.
 	m.sendOnce.Do(func() { close(m.sendDone) })

@@ -814,6 +814,7 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 		if dgConn, ok := ac.RawConn().(DatagramConn); ok {
 			if dgAEAD, err := NewDatagramAEAD(ac.SessionKeysSnapshot(true), true); err == nil {
 				dg = newDatagramMux(dgConn, dgAEAD)
+				dg.SetFragEnabled(negCaps&CapUDPFrag != 0)
 				if negCaps&CapDatagramRekey != 0 {
 					ac.SetRekeyHooks(
 						func(k [AES256KeySize]byte, b [GCMNonceSize]byte, ep uint32) { _ = dg.aead.RotateSend(k, b, ep) },
@@ -1558,6 +1559,7 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 		if dgConn, ok := remote.(DatagramConn); ok {
 			if dgAEAD, err := NewDatagramAEAD(ac.SessionKeysSnapshot(false), false); err == nil {
 				sess.dg = newDatagramMux(dgConn, dgAEAD)
+				sess.dg.SetFragEnabled(negCaps&CapUDPFrag != 0)
 				if negCaps&CapDatagramRekey != 0 {
 					dgRef := sess.dg
 					ac.SetRekeyHooks(

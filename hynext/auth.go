@@ -24,8 +24,9 @@ const (
 	CapRekey         uint32 = 1 << 6
 	CapTLSBind       uint32 = 1 << 7
 	CapDatagramRekey uint32 = 1 << 8
+	CapUDPFrag       uint32 = 1 << 9
 
-	DefaultCaps = CapStreamReset | CapUDPAssoc | CapProfileHop | CapBurstSmear | CapBulkRotate | CapDatagram | CapRekey | CapTLSBind | CapDatagramRekey
+	DefaultCaps = CapStreamReset | CapUDPAssoc | CapProfileHop | CapBurstSmear | CapBulkRotate | CapDatagram | CapRekey | CapTLSBind | CapDatagramRekey | CapUDPFrag
 
 	helloPayloadSize = 6
 )
