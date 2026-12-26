@@ -180,7 +180,7 @@ func TestWave2_DatagramQoSPrioritizesInteractiveAndSkipsClosedAndStale(t *testin
 		streamID:    1,
 		enqueuedAt:  time.Now().Add(-2 * defaultInteractiveDatagramTTL),
 		interactive: true,
-		pkt:         sendAEAD.Seal(stalePlain),
+		plain:       stalePlain,
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -310,4 +310,64 @@ func TestWave2_HandshakeSkewCheckedBeforeUserStoreMatch(t *testing.T) {
 	if ok || !errors.Is(err, ErrClockSkew) {
 		t.Fatalf("expected (false, ErrClockSkew), got (%v, %v)", ok, err)
 	}
+}
+
+func TestWave2_QoSReorderDoesNotTriggerReplayWindow(t *testing.T) {
+	keys := DeriveSessionKeys([]byte("wave2-qos-replay-psk"), [NonceSize]byte{3}, [NonceSize]byte{4})
+	sendAEAD, err := NewDatagramAEAD(keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvAEAD, err := NewDatagramAEAD(keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bulkCount = 80
+	const voiceCount = 4
+	const total = bulkCount + voiceCount
+	dc := &captureDGConn{ch: make(chan []byte, total)}
+	mux := newDatagramMux(dc, sendAEAD)
+	mux.register(1)
+
+	bulkFrame, err := encodeUDPFrame("1.1.1.1:443", bytes.Repeat([]byte("B"), 900))
+	if err != nil {
+		t.Fatal(err)
+	}
+	voiceFrame, err := encodeUDPFrame("162.159.130.233:50000", bytes.Repeat([]byte("V"), 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range bulkCount {
+		if err := mux.send(1, bulkFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range voiceCount {
+		if err := mux.send(1, voiceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mux.sendOnce.Do(func() { go mux.sendLoop(ctx) })
+
+	delivered := 0
+	for range total {
+		select {
+		case pkt := <-dc.ch:
+			if _, err := recvAEAD.Open(pkt); err != nil {
+				t.Fatalf("packet %d rejected by receiver (replay window broken by QoS reorder): %v", delivered, err)
+			}
+			delivered++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for datagram %d/%d", delivered, total)
+		}
+	}
+	if delivered != total {
+		t.Fatalf("delivered %d/%d packets", delivered, total)
+	}
+	cancel()
+	mux.close()
+	<-mux.SendDone()
 }

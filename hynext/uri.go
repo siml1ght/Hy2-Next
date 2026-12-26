@@ -234,6 +234,8 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	}
 	if !p.MimicHop {
 		q.Set("mimic_hop", "0")
+	} else if p.MimicHopSet {
+		q.Set("mimic_hop", "1")
 	}
 	if p.MaxRateMbps > 0 && p.MaxRateMbps != 180 {
 		q.Set("max_rate", strconv.Itoa(p.MaxRateMbps))

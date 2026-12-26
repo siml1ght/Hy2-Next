@@ -434,7 +434,7 @@ type dgSendItem struct {
 	streamID    uint32
 	enqueuedAt  time.Time
 	interactive bool
-	pkt         []byte
+	plain       []byte
 }
 
 // dgSendQueue is a bounded two-class (interactive / bulk) priority ring queue
@@ -676,15 +676,16 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 		streamID:    streamID,
 		enqueuedAt:  time.Now(),
 		interactive: isInteractiveUDPFrame(frame),
-		pkt:         m.aead.Seal(plain),
+		plain:       plain,
 	})
 	return nil
 }
 
 // sendLoop drains sendRing onto the underlying QUIC DatagramConn. Closed-stream
-// packets and stale interactive datagrams are skipped before hitting the wire.
-// On a dynamic DatagramTooLargeError, maxWireBytes is shrunk so subsequent
-// datagrams fall back to the ordered stream.
+// packets and stale interactive datagrams are skipped BEFORE AEAD sealing so
+// seq numbers are assigned strictly in wire send order (never tripping the
+// receiver's 64-packet sliding replay window when hi overtakes lo) and no CPU
+// is wasted encrypting dropped packets.
 func (m *datagramMux) sendLoop(ctx context.Context) {
 	defer close(m.sendDone)
 	for {
@@ -700,7 +701,8 @@ func (m *datagramMux) sendLoop(ctx context.Context) {
 			m.expiredInteractive.Add(1)
 			continue
 		}
-		if err := m.conn.SendDatagram(item.pkt); err != nil {
+		pkt := m.aead.Seal(item.plain)
+		if err := m.conn.SendDatagram(pkt); err != nil {
 			var tooLarge *quic.DatagramTooLargeError
 			if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
 				m.sendTooLarge.Add(1)
