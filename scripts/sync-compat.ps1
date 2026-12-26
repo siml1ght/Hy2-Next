@@ -72,7 +72,7 @@ if ([string]::IsNullOrWhiteSpace($CompatRepo)) {
 $srcHynext = Join-Path $SourceRepo 'hynext'
 $dstHynext = Join-Path $CompatRepo 'hynext'
 $preserveFiles = @('reliability_synctest_test.go', 'reliability_synctest_stub_test.go')
-$skipCompatFiles = @('v22_wave1_test.go', 'v22_wave11_test.go', 'v22_wave12_test.go')
+$skipCompatFiles = @('v22_wave1_test.go', 'v22_wave11_test.go', 'v22_wave12_test.go', 'wave_a_test.go')
 
 if (-not (Test-Path $srcHynext)) { throw "Source directory not found: $srcHynext" }
 if (-not (Test-Path $dstHynext)) { New-Item -ItemType Directory -Path $dstHynext -Force | Out-Null }
@@ -108,6 +108,7 @@ foreach ($name in @('adaptive_cc.go', 'v09_test.go', 'reliability_test.go', 'v22
     $content = $content -replace "(?m)^[ \t]*`"github\.com/sagernet/quic-go/monotime`"\r?\n", ''
     $content = $content.Replace('monotime.Time', 'time.Time')
     $content = $content.Replace('monotime.Now()', 'time.Now()')
+    $content = $content.Replace('.Sub(0)', '.Sub(time.Unix(0, 0))')
     $content = $content.Replace('congestion.InitialPacketSize)', 'congestion.InitialPacketSizeIPv4)')
     Write-Utf8NoBom $p $content
 }

@@ -986,6 +986,16 @@ func (s *ProxyServer) serveMuxSessionWithCaps(parent context.Context, ac *AEADFr
 	}
 }
 
+type muxDialKey struct{}
+
+// Immutable after dialing. Only a failover selection supplies a dialer.
+type muxTransport struct {
+	kind    string
+	dialer  *FailoverDialer
+	addr    string
+	timeout time.Duration
+}
+
 // MuxClientSession multiplexes many local SOCKS5 streams over a single AEADFrameConn.
 type MuxClientSession struct {
 	ac         *AEADFrameConn
@@ -1008,6 +1018,7 @@ type MuxClientSession struct {
 	doneCh            chan struct{}
 	onClosed          func()
 	budget            *queueBudget
+	transport         muxTransport
 }
 
 func (m *MuxClientSession) recordThroughput(bytes int64, dur time.Duration) {
@@ -1328,6 +1339,8 @@ func (c *SOCKS5Client) Close() {
 	c.closed.Store(true)
 	c.poolGen++
 	c.cancel()
+	c.stopProbeLocked()
+	probeDone := c.probeDone
 	pool := make([]*MuxClientSession, len(c.muxPool))
 	copy(pool, c.muxPool)
 	for s := range c.retired {
@@ -1346,6 +1359,9 @@ func (c *SOCKS5Client) Close() {
 			s.close()
 		}
 	}
+	if probeDone != nil {
+		<-probeDone
+	}
 }
 
 // ResetSessions immediately closes active and retired mux sessions (e.g. after
@@ -1353,6 +1369,7 @@ func (c *SOCKS5Client) Close() {
 func (c *SOCKS5Client) ResetSessions() {
 	c.muxMu.Lock()
 	c.poolGen++
+	c.stopProbeLocked()
 	pool := make([]*MuxClientSession, 0, len(c.muxPool)+len(c.retired))
 	for i, s := range c.muxPool {
 		if s != nil {
@@ -1457,6 +1474,7 @@ func (c *SOCKS5Client) getOrCreateMuxContext(ctx context.Context) (*MuxClientSes
 		// 2. If no free slot needs dialing, check for any healthy slot right away.
 		if slot == -1 || time.Now().Before(c.retryAfter) {
 			if chosen := c.bestMuxLocked(); chosen != nil {
+				c.maybeProbeLocked()
 				c.muxMu.Unlock()
 				return chosen, nil
 			}
@@ -1524,19 +1542,8 @@ func (c *SOCKS5Client) getOrCreateMuxContext(ctx context.Context) (*MuxClientSes
 			continue
 		}
 		if err == nil {
-			// Publish all fields and the slot before either goroutine can exit.
-			sess.onClosed = func() {
-				c.muxMu.Lock()
-				delete(c.retired, sess)
-				if c.muxPool[slot] == sess {
-					c.muxPool[slot] = nil
-				}
-				c.slotCond.Broadcast()
-				c.muxMu.Unlock()
-			}
-			sess.budget = &c.queue
-			c.muxPool[slot] = sess
-			sess.start()
+			c.publishMuxLocked(slot, sess)
+			c.maybeProbeLocked()
 		} else if healthy := c.bestMuxLocked(); healthy != nil {
 			c.retryAfter = time.Now().Add(time.Second)
 			sess, err = healthy, nil
@@ -1547,15 +1554,156 @@ func (c *SOCKS5Client) getOrCreateMuxContext(ctx context.Context) (*MuxClientSes
 	}
 }
 
+func (c *SOCKS5Client) publishMuxLocked(slot int, sess *MuxClientSession) {
+	sess.onClosed = func() {
+		c.muxMu.Lock()
+		delete(c.retired, sess)
+		if c.muxPool[slot] == sess {
+			c.muxPool[slot] = nil
+		}
+		c.slotCond.Broadcast()
+		c.muxMu.Unlock()
+	}
+	sess.budget = &c.queue
+	c.muxPool[slot] = sess
+	sess.start()
+}
+
+func (c *SOCKS5Client) stopProbeLocked() {
+	if c.probeTimer != nil {
+		c.probeTimer.Stop()
+		c.probeTimer = nil
+	}
+	if c.probeCancel != nil {
+		c.probeCancel()
+	}
+}
+
+// Arm one timer even if no more streams arrive. A lookup can also observe
+// an early ResetCooldown and start the probe before the timer fires.
+func (c *SOCKS5Client) maybeProbeLocked() {
+	if c.closed.Load() || c.probeDone != nil {
+		return
+	}
+	slot := -1
+	for i, s := range c.muxPool {
+		if s == nil || !s.isHealthy() || c.slotDialing[i] {
+			return
+		}
+		tr := s.transport
+		if slot < 0 && tr.kind == "tcp" && tr.dialer != nil && tr.dialer.PrimaryName == "quic" {
+			slot = i
+		}
+	}
+	if slot < 0 {
+		return
+	}
+	old := c.muxPool[slot]
+	f := old.transport.dialer
+	delay, epoch := f.primaryState()
+	if delay > 0 {
+		if c.probeTimer == nil {
+			var timer *time.Timer
+			timer = time.AfterFunc(delay, func() {
+				c.muxMu.Lock()
+				defer c.muxMu.Unlock()
+				if c.probeTimer == timer {
+					c.probeTimer = nil
+					c.maybeProbeLocked()
+				}
+			})
+			c.probeTimer = timer
+		}
+		return
+	}
+	if f.PrimaryDialContext == nil && f.PrimaryDial == nil {
+		return
+	}
+	c.stopProbeLocked()
+	timeout := f.primaryTimeout(old.transport.timeout)
+	if timeout <= 0 {
+		timeout = DefaultQUICProbeTimeout
+	}
+	timeout = min(timeout, c.cfg.HandshakeTimeout)
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	c.probeCancel = cancel
+	c.probeDone = make(chan struct{})
+	go c.probeMux(ctx, slot, old, c.poolGen, epoch, timeout)
+}
+
+func (c *SOCKS5Client) probeMux(ctx context.Context, slot int, old *MuxClientSession, gen, epoch uint64, timeout time.Duration) {
+	tr := old.transport
+	f := tr.dialer
+	remote, err := f.dialPrimary(ctx, tr.addr, timeout)
+	var sess *MuxClientSession
+	if err == nil {
+		sess, err = c.handshakeMux(ctx, remote)
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+
+	c.muxMu.Lock()
+	// A probe deadline counts as a failure. Close and ResetSessions both
+	// advance poolGen, so a canceled generation cannot affect the new pool.
+	current := gen == c.poolGen && c.muxPool[slot] == old
+	if current {
+		f.recordPrimary(epoch, err)
+	}
+	swap := current && err == nil && old.isHealthy()
+	if swap {
+		sess.transport.kind = "quic"
+		old.draining.Store(true)
+		c.retired[old] = struct{}{}
+		c.publishMuxLocked(slot, sess)
+	}
+	c.muxMu.Unlock()
+
+	// Closing can call onClosed, which also takes muxMu.
+	if swap {
+		old.retire()
+	} else if sess != nil {
+		sess.close()
+	}
+	c.muxMu.Lock()
+	c.probeCancel()
+	c.probeCancel = nil
+	close(c.probeDone)
+	c.probeDone = nil
+	if !swap {
+		c.maybeProbeLocked()
+	}
+	c.muxMu.Unlock()
+	if swap && f.OnSelect != nil {
+		f.OnSelect(f.PrimaryName, nil)
+	}
+}
+
 func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 	return c.dialMuxSlotContext(c.ctx)
 }
 
 func (c *SOCKS5Client) dialMuxSlotContext(ctx context.Context) (*MuxClientSession, error) {
-	remote, err := c.dialRemoteContext(ctx)
+	var selected atomic.Pointer[muxTransport]
+	remote, err := c.dialRemoteContext(context.WithValue(ctx, muxDialKey{}, &selected))
 	if err != nil {
 		return nil, err
 	}
+	sess, err := c.handshakeMux(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	if tr := selected.Load(); tr != nil {
+		sess.transport = *tr
+	} else if _, ok := remote.(*quicStreamConn); ok {
+		sess.transport.kind = "quic"
+	} else {
+		sess.transport.kind = "tcp"
+	}
+	return sess, nil
+}
+
+func (c *SOCKS5Client) handshakeMux(ctx context.Context, remote net.Conn) (*MuxClientSession, error) {
 	if c.closed.Load() {
 		_ = remote.Close()
 		return nil, ErrMuxClosed

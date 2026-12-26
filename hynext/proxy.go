@@ -584,6 +584,8 @@ type SOCKS5ClientConfig struct {
 	// DialRemote optionally overrides dialing ServerAddr (e.g. to wrap in TLS 1.3).
 	DialRemote func(addr string, timeout time.Duration) (net.Conn, error)
 	// DialRemoteContext takes precedence and is canceled by Close.
+	// Forward ctx to FailoverDialer.DialContext with primary "quic" and
+	// fallback "tcp" to enable background QUIC recovery in the mux pool.
 	DialRemoteContext func(context.Context, string) (net.Conn, error)
 	Now               func() time.Time
 }
@@ -605,6 +607,9 @@ type SOCKS5Client struct {
 	slotCond    *sync.Cond
 	poolGen     uint64
 	poolNext    atomic.Uint64
+	probeTimer  *time.Timer // protected by muxMu, as are probeCancel and probeDone
+	probeCancel context.CancelFunc
+	probeDone   chan struct{}
 }
 
 // NewSOCKS5Client constructs a local SOCKS5 client.

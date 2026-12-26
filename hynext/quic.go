@@ -546,27 +546,80 @@ func (f *FailoverDialer) Dial(addr string, timeout time.Duration) (net.Conn, err
 	return f.DialContext(context.Background(), addr, timeout)
 }
 
+func (f *FailoverDialer) now() time.Time {
+	if f.Now != nil {
+		return f.Now()
+	}
+	return time.Now()
+}
+
+// primaryState snapshots the cooldown and its failure epoch together.
+func (f *FailoverDialer) primaryState() (time.Duration, uint64) {
+	now := f.now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cooldownUntil.Sub(now), f.failEpoch
+}
+
+// ReadyToReprobe reports whether a primary attempt is currently allowed.
+func (f *FailoverDialer) ReadyToReprobe() bool {
+	delay, _ := f.primaryState()
+	return delay <= 0 && (f.PrimaryDialContext != nil || f.PrimaryDial != nil)
+}
+
+func (f *FailoverDialer) primaryTimeout(timeout time.Duration) time.Duration {
+	if f.PrimaryTimeout > 0 && (timeout <= 0 || f.PrimaryTimeout < timeout) {
+		return f.PrimaryTimeout
+	}
+	return timeout
+}
+
+func (f *FailoverDialer) dialPrimary(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	if f.PrimaryDialContext != nil {
+		return f.PrimaryDialContext(ctx, addr, timeout)
+	}
+	return f.PrimaryDial(addr, timeout)
+}
+
+// A mux probe reports success only after the session handshake also succeeded.
+func (f *FailoverDialer) recordPrimary(epoch uint64, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil {
+		f.failStreak = 0
+		f.failEpoch++
+		f.cooldownUntil = time.Time{}
+		return
+	}
+	if f.failEpoch != epoch {
+		return // Another result already accounted for this wave of failures.
+	}
+	f.failEpoch++
+	f.failStreak++
+	cd := f.Cooldown
+	if cd <= 0 {
+		cd = DefaultFailoverCooldown
+	}
+	if f.failStreak == 1 {
+		cd = min(cd, 10*time.Second)
+	}
+	f.cooldownUntil = f.now().Add(cd)
+}
+
 // DialContext is Dial honoring ctx cancellation on both primary and fallback dials.
 func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	nowFn := f.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	now := nowFn()
-
-	f.mu.Lock()
-	inCooldown := now.Before(f.cooldownUntil)
-	attemptEpoch := f.failEpoch
-	f.mu.Unlock()
-
-	callPrimary := func(pTimeout time.Duration) (net.Conn, error) {
-		if f.PrimaryDialContext != nil {
-			return f.PrimaryDialContext(ctx, addr, pTimeout)
+	selected := func(name string, err error) {
+		// Per-dial metadata survives a DialRemoteContext closure without wrapping
+		// net.Conn (which would hide TLS binding and QUIC datagram methods).
+		if dst, ok := ctx.Value(muxDialKey{}).(*atomic.Pointer[muxTransport]); ok {
+			dst.Store(&muxTransport{kind: name, dialer: f, addr: addr, timeout: timeout})
 		}
-		return f.PrimaryDial(addr, pTimeout)
+		if f.OnSelect != nil {
+			f.OnSelect(name, err)
+		}
 	}
 	callFallback := func() (net.Conn, error) {
 		if f.FallbackDialContext != nil {
@@ -577,43 +630,18 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 	hasPrimary := f.PrimaryDialContext != nil || f.PrimaryDial != nil
 	hasFallback := f.FallbackDialContext != nil || f.FallbackDial != nil
 
-	if !inCooldown && hasPrimary {
-		pTimeout := f.PrimaryTimeout
-		if pTimeout <= 0 || (timeout > 0 && pTimeout > timeout) {
-			pTimeout = timeout
-		}
-		conn, err := callPrimary(pTimeout)
+	delay, epoch := f.primaryState()
+	if delay <= 0 && hasPrimary {
+		conn, err := f.dialPrimary(ctx, addr, f.primaryTimeout(timeout))
 		if err == nil {
-			f.mu.Lock()
-			f.failStreak = 0
-			f.failEpoch++
-			f.cooldownUntil = time.Time{}
-			f.mu.Unlock()
-			if f.OnSelect != nil {
-				f.OnSelect(f.PrimaryName, nil)
-			}
+			f.recordPrimary(epoch, nil)
+			selected(f.PrimaryName, nil)
 			return conn, nil
 		}
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		cd := f.Cooldown
-		if cd <= 0 {
-			cd = DefaultFailoverCooldown
-		}
-		f.mu.Lock()
-		// Treat concurrent primary failures from the same dial wave as a single failure episode.
-		if f.failEpoch == attemptEpoch {
-			f.failEpoch++
-			f.failStreak++
-			appliedCD := cd
-			if f.failStreak == 1 && appliedCD > 10*time.Second {
-				// Soft cooldown on first transient UDP hiccup; full cooldown on consecutive failures.
-				appliedCD = 10 * time.Second
-			}
-			f.cooldownUntil = nowFn().Add(appliedCD)
-		}
-		f.mu.Unlock()
+		f.recordPrimary(epoch, err)
 
 		if !hasFallback {
 			return nil, err
@@ -622,9 +650,7 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 		if fbErr != nil {
 			return nil, fmt.Errorf("hynext: %s failed (%v); %s failed (%w)", f.PrimaryName, err, f.FallbackName, fbErr)
 		}
-		if f.OnSelect != nil {
-			f.OnSelect(f.FallbackName, err)
-		}
+		selected(f.FallbackName, err)
 		return fbConn, nil
 	}
 
@@ -635,9 +661,7 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 	if fbErr != nil {
 		return nil, fbErr
 	}
-	if f.OnSelect != nil {
-		f.OnSelect(f.FallbackName, nil)
-	}
+	selected(f.FallbackName, nil)
 	return fbConn, nil
 }
 
