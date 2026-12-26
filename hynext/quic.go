@@ -27,9 +27,9 @@ const (
 	defaultQUICMaxStreamsPerConn = 256
 
 	// Default cooldown after a failed primary (QUIC) dial in auto failover mode.
-	DefaultFailoverCooldown = 60 * time.Second
+	DefaultFailoverCooldown = 30 * time.Second
 	// Default short probe timeout for QUIC inside auto failover mode.
-	DefaultQUICProbeTimeout = 2 * time.Second
+	DefaultQUICProbeTimeout = 3 * time.Second
 )
 
 var defaultQUICMaxIdleNanos atomic.Int64
@@ -519,6 +519,7 @@ type FailoverDialer struct {
 	mu                  sync.Mutex
 	cooldownUntil       time.Time
 	failStreak          int
+	failEpoch           uint64
 	PrimaryName         string
 	PrimaryTimeout      time.Duration
 	PrimaryDial         func(addr string, timeout time.Duration) (net.Conn, error)
@@ -536,6 +537,7 @@ func (f *FailoverDialer) ResetCooldown() {
 	f.mu.Lock()
 	f.cooldownUntil = time.Time{}
 	f.failStreak = 0
+	f.failEpoch++
 	f.mu.Unlock()
 }
 
@@ -557,6 +559,7 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 
 	f.mu.Lock()
 	inCooldown := now.Before(f.cooldownUntil)
+	attemptEpoch := f.failEpoch
 	f.mu.Unlock()
 
 	callPrimary := func(pTimeout time.Duration) (net.Conn, error) {
@@ -583,6 +586,8 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 		if err == nil {
 			f.mu.Lock()
 			f.failStreak = 0
+			f.failEpoch++
+			f.cooldownUntil = time.Time{}
 			f.mu.Unlock()
 			if f.OnSelect != nil {
 				f.OnSelect(f.PrimaryName, nil)
@@ -597,13 +602,17 @@ func (f *FailoverDialer) DialContext(ctx context.Context, addr string, timeout t
 			cd = DefaultFailoverCooldown
 		}
 		f.mu.Lock()
-		f.failStreak++
-		appliedCD := cd
-		if f.failStreak == 1 && appliedCD > 10*time.Second {
-			// Soft cooldown on first transient UDP hiccup; full cooldown on consecutive failures.
-			appliedCD = 10 * time.Second
+		// Treat concurrent primary failures from the same dial wave as a single failure episode.
+		if f.failEpoch == attemptEpoch {
+			f.failEpoch++
+			f.failStreak++
+			appliedCD := cd
+			if f.failStreak == 1 && appliedCD > 10*time.Second {
+				// Soft cooldown on first transient UDP hiccup; full cooldown on consecutive failures.
+				appliedCD = 10 * time.Second
+			}
+			f.cooldownUntil = nowFn().Add(appliedCD)
 		}
-		f.cooldownUntil = now.Add(appliedCD)
 		f.mu.Unlock()
 
 		if !hasFallback {

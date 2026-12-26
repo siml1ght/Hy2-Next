@@ -358,6 +358,7 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 	target := o.hopWriteAddr(remoteAddr)
 	buf := make([]byte, 2048)
 	const maxAttempts = 2
+	pendingRands := make([][16]byte, 0, maxAttempts)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if hsCtx.Err() != nil {
 			if ctx.Err() != nil {
@@ -377,6 +378,7 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 		if err != nil {
 			return err
 		}
+		pendingRands = append(pendingRands, clientRand)
 		dlMu.Lock()
 		if hsCtx.Err() != nil {
 			dlMu.Unlock()
@@ -417,7 +419,14 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 			if !sameDTLSPeer(from, target, o.hopEnabled.Load()) {
 				continue
 			}
-			if verifyDTLSServerFlight(buf[:n], clientRand, o.computeMAC16) {
+			matched := false
+			for _, randCandidate := range pendingRands {
+				if verifyDTLSServerFlight(buf[:n], randCandidate, o.computeMAC16) {
+					matched = true
+					break
+				}
+			}
+			if matched {
 				finPkt, ferr := buildDTLSClientFinished(o.computeMAC16)
 				if ferr != nil {
 					return ferr
