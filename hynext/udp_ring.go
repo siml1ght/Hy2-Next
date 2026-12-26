@@ -878,6 +878,10 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 }
 
 func (m *datagramMux) handleFragment(streamID uint32, body []byte) ([]byte, bool) {
+	if !m.fragEnabled.Load() {
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
 	if len(body) <= dgFragHdrSize {
 		m.fragsDropped.Add(1)
 		return nil, false
@@ -981,6 +985,19 @@ func (m *datagramMux) handleFragment(streamID uint32, body []byte) ([]byte, bool
 		m.reasmMu.Unlock()
 		return nil, false
 	}
+	// Enforce BOTH per-stream and mux-wide byte caps before every fragment append,
+	// not only when creating a new reassembly entry.
+	curStreamBytes := 0
+	for k, e := range m.reasm {
+		if k.streamID == streamID {
+			curStreamBytes += e.totalBytes
+		}
+	}
+	if curStreamBytes+len(chunk) > dgMaxReasmBytesPerStream || m.reasmBytes+len(chunk) > dgMaxReasmBytes {
+		m.reasmMu.Unlock()
+		m.fragsDropped.Add(1)
+		return nil, false
+	}
 	cp := make([]byte, len(chunk))
 	copy(cp, chunk)
 	entry.chunks[fragID] = cp
@@ -1054,6 +1071,10 @@ func (m *datagramMux) run(ctx context.Context) {
 		streamID := binary.BigEndian.Uint32(plain[0:streamIDSize])
 		frame := plain[streamIDSize:]
 		if len(frame) >= 2 && binary.BigEndian.Uint16(frame[0:2]) == dgFragSentinel {
+			if !m.fragEnabled.Load() {
+				m.fragsDropped.Add(1)
+				continue
+			}
 			var ok bool
 			frame, ok = m.handleFragment(streamID, frame)
 			if !ok {

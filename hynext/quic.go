@@ -486,7 +486,7 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 	}
 	var maxRateBps uint64
 	if opts.MaxRateMbps > 0 {
-		maxRateBps = opts.MaxRateMbps * bytesPerMbps
+		maxRateBps = mbpsToBytesPerSec(opts.MaxRateMbps)
 	}
 	conn.SetCongestionControl(NewAdaptiveHumanCC(0, maxRateBps))
 	stream, err := conn.OpenStreamSync(ctx)

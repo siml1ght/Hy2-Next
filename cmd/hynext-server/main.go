@@ -49,6 +49,9 @@ func main() {
 		log.Fatalf("hynext-server: %v", err)
 	}
 	hynext.SetDefaultObfsStrictV3(*quicObfsStrictV3)
+	if *maxRateMbps > ^uint64(0)/125_000 {
+		log.Fatalf("hynext-server: -max-rate-mbps %d overflows uint64 bytes/s", *maxRateMbps)
+	}
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
 	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 

@@ -27,6 +27,14 @@ const (
 
 var configuredMaxRateBps atomic.Uint64
 
+func mbpsToBytesPerSec(mbps uint64) uint64 {
+	const maxMbps = ^uint64(0) / bytesPerMbps
+	if mbps > maxMbps {
+		return ^uint64(0)
+	}
+	return mbps * bytesPerMbps
+}
+
 // SetDefaultMaxRateMbps sets the process-wide AdaptiveHumanCC max rate ceiling
 // in decimal Mbps (0 resets to the built-in 180 Mbps default). Race-free.
 func SetDefaultMaxRateMbps(mbps uint64) {
@@ -34,7 +42,7 @@ func SetDefaultMaxRateMbps(mbps uint64) {
 		configuredMaxRateBps.Store(0)
 		return
 	}
-	configuredMaxRateBps.Store(mbps * bytesPerMbps)
+	configuredMaxRateBps.Store(mbpsToBytesPerSec(mbps))
 }
 
 // DefaultMaxRateMbps returns the active AdaptiveHumanCC max rate ceiling in decimal Mbps.

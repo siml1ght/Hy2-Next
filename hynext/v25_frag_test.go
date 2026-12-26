@@ -134,6 +134,7 @@ func TestV25_DatagramFragLossAndExpiryNoHoL(t *testing.T) {
 	_, sEnd := newPipeDatagramPair(16)
 	sMux := newDatagramMux(sEnd, sAEAD)
 	defer sMux.close()
+	sMux.SetFragEnabled(true)
 	sMux.register(1)
 
 	makeFrag := func(msgID uint32, fragID, fragCount byte, chunk []byte) []byte {
@@ -183,6 +184,7 @@ func TestV25_DatagramFragDoSBounds(t *testing.T) {
 	_, sEnd := newPipeDatagramPair(16)
 	sMux := newDatagramMux(sEnd, sAEAD)
 	defer sMux.close()
+	sMux.SetFragEnabled(true)
 	sMux.register(1)
 
 	chunk := bytes.Repeat([]byte{0x11}, 500)
@@ -199,5 +201,58 @@ func TestV25_DatagramFragDoSBounds(t *testing.T) {
 	sMux.reasmMu.Unlock()
 	if entries > dgMaxReasmPerMux || totalBytes > dgMaxReasmBytes {
 		t.Fatalf("reassembly exceeded DoS bounds: entries=%d/%d bytes=%d/%d", entries, dgMaxReasmPerMux, totalBytes, dgMaxReasmBytes)
+	}
+}
+
+func TestV252_FragDisabledDropsAndByteCapOnAppend(t *testing.T) {
+	var cn, sn [NonceSize]byte
+	keys := DeriveSessionKeys([]byte("v252-frag-guards-psk"), cn, sn)
+	sAEAD, err := NewDatagramAEAD(keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sEnd := newPipeDatagramPair(16)
+	sMux := newDatagramMux(sEnd, sAEAD)
+	defer sMux.close()
+	sMux.register(1)
+
+	makeFrag := func(msgID uint32, fragID, fragCount byte, chunk []byte) []byte {
+		b := make([]byte, dgFragHdrSize+len(chunk))
+		b[2], b[3], b[4], b[5] = byte(msgID>>24), byte(msgID>>16), byte(msgID>>8), byte(msgID)
+		b[6] = fragID
+		b[7] = fragCount
+		copy(b[dgFragHdrSize:], chunk)
+		return b
+	}
+
+	// 1. When CapUDPFrag is NOT negotiated, incoming fragments must be rejected.
+	if _, ok := sMux.handleFragment(1, makeFrag(1, 0, 2, []byte("AA"))); ok {
+		t.Fatal("expected fragment rejected when fragEnabled=false")
+	}
+	if _, ok := sMux.handleFragment(1, makeFrag(1, 1, 2, []byte("BB"))); ok {
+		t.Fatal("expected fragment rejected when fragEnabled=false")
+	}
+
+	// 2. When fragEnabled=true, appending a fragment to an EXISTING entry must never
+	// exceed dgMaxReasmBytesPerStream (32 KiB).
+	sMux.SetFragEnabled(true)
+	bigChunk := bytes.Repeat([]byte{0x22}, 1400)
+	for msgID := uint32(10); msgID < 26; msgID++ {
+		sMux.handleFragment(1, makeFrag(msgID, 0, 3, bigChunk)) // 16 * 1400 = 22400 B
+	}
+	for msgID := uint32(10); msgID < 26; msgID++ {
+		sMux.handleFragment(1, makeFrag(msgID, 1, 3, bigChunk)) // attempts 22400 + 22400 > 32768 B
+	}
+	sMux.reasmMu.Lock()
+	totalBytes := sMux.reasmBytes
+	sMux.reasmMu.Unlock()
+	if totalBytes > dgMaxReasmBytesPerStream {
+		t.Fatalf("per-stream reassembly byte cap exceeded: %d > %d", totalBytes, dgMaxReasmBytesPerStream)
+	}
+
+	// 3. Overflow-safe Mbps -> bytes/s conversion.
+	const overflowMbps = (^uint64(0) / 125_000) + 1
+	if got := mbpsToBytesPerSec(overflowMbps); got != ^uint64(0) {
+		t.Fatalf("expected saturated MaxUint64 on overflow, got %d", got)
 	}
 }
