@@ -29,6 +29,7 @@ func main() {
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Optional shared PSK for QUIC UDP obfs (defaults to PSK)")
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw, stun, or dtls (must match server)")
 	quicObfsV2 := flag.Bool("quic-obfs-v2", false, "Use legacy unauthenticated v2 UDP obfs framing for older servers")
+	quicBurstShaping := flag.Bool("quic-burst-shaping", false, "Enable RegulaTor-inspired micro-burst pacing on UDP/QUIC obfuscated writes")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
@@ -101,6 +102,7 @@ func main() {
 	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(mode)); err != nil {
 		log.Fatalf("hynext-client: %v", err)
 	}
+	hynext.SetDefaultObfsBurstShaping(*quicBurstShaping)
 	if *maxRateMbps > ^uint64(0)/125_000 {
 		log.Fatalf("hynext-client: -max-rate-mbps %d overflows uint64 bytes/s", *maxRateMbps)
 	}
