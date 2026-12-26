@@ -428,6 +428,53 @@ func TestWave2_AdaptiveCCRouteShiftNoCollapse(t *testing.T) {
 	if minSeenRate < 12_500_000 {
 		t.Fatalf("route shift dropped rate too low: %d B/s (want >= 12500000)", minSeenRate)
 	}
+
+	// Case C: Initial spike then flat plateau (30ms -> 80ms -> 74ms steady for 60s).
+	// Must rebase to 74ms on the second observation epoch (no permanent 4 Mbps lock-up).
+	cc3 := NewAdaptiveHumanCC(22_500_000, 22_500_000)
+	cc3.mu.Lock()
+	cc3.windowStart = base
+	cc3.ackedBytes = 6_750_000
+	cc3.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	now = base.Add(600 * time.Millisecond)
+	cc3.ackedBytes = uint64(float64(cc3.targetRateBps) * 0.3)
+	cc3.recomputeRateLocked(80*time.Millisecond, now)
+	now = now.Add(300 * time.Millisecond)
+	for range 200 {
+		cc3.ackedBytes = uint64(float64(cc3.targetRateBps) * 0.3)
+		cc3.lostBytes = 0
+		cc3.recomputeRateLocked(74*time.Millisecond, now)
+		now = now.Add(300 * time.Millisecond)
+	}
+	rateC := cc3.targetRateBps
+	minC := cc3.minRTT
+	activeC := cc3.delayBackoffActive
+	cc3.mu.Unlock()
+	if minC != 74*time.Millisecond || activeC || rateC < 12_500_000 {
+		t.Fatalf("spike+flat plateau locked up: rate=%d B/s minRTT=%v delayActive=%v", rateC, minC, activeC)
+	}
+
+	// Case D: Strictly growing queue (60 -> 80 -> 100 -> ... -> 240ms) must NOT
+	// be mistaken for a route shift and must keep minRTT anchored at 30ms.
+	cc4 := NewAdaptiveHumanCC(22_500_000, 22_500_000)
+	cc4.mu.Lock()
+	cc4.windowStart = base
+	cc4.ackedBytes = 6_750_000
+	cc4.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	now = base.Add(600 * time.Millisecond)
+	for i := range 10 {
+		cc4.ackedBytes = uint64(50_000_000/8) * 3 / 10
+		cc4.lostBytes = 0
+		cc4.recomputeRateLocked(time.Duration(60+20*i)*time.Millisecond, now)
+		now = now.Add(300 * time.Millisecond)
+	}
+	minD := cc4.minRTT
+	rateD := cc4.targetRateBps
+	activeD := cc4.delayBackoffActive
+	cc4.mu.Unlock()
+	if minD != 30*time.Millisecond || !activeD {
+		t.Fatalf("growing queue falsely rebased minRTT: minRTT=%v rate=%d delayActive=%v", minD, rateD, activeD)
+	}
 }
 
 func TestWave2_AdaptiveCCMinRTTNotPollutedDuringBufferbloat(t *testing.T) {

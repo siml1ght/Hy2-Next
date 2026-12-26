@@ -278,16 +278,27 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 			c.delayMinRTTSeen = rtt
 		}
 		c.delayStreak++
-		// If backing off for several consecutive windows does not reduce RTT
-		// under low loss, treat it as a baseline route shift rather than bufferbloat.
-		if c.delayStreak >= delayRouteShiftWindows && lossRatio < 0.02 && c.delayMinRTTSeen > c.delayStartRTT-delayDropDelta {
-			c.minRTT = c.delayMinRTTSeen
-			c.minRTTUpdatedAt = now
-			c.delayStreak = 0
-			c.delayBackoffActive = false
-			c.delayStartRTT = 0
-			c.delayMinRTTSeen = 0
-			delayElevated = false
+		if c.delayStreak >= delayRouteShiftWindows {
+			// Rebase only on a genuinely flat elevated plateau (neither draining
+			// nor growing) under low loss.
+			if lossRatio < 0.02 &&
+				c.delayMinRTTSeen > c.delayStartRTT-delayDropDelta &&
+				rtt <= c.delayStartRTT+delayDropDelta {
+				c.minRTT = c.delayMinRTTSeen
+				c.minRTTUpdatedAt = now
+				c.delayStreak = 0
+				c.delayBackoffActive = false
+				c.delayStartRTT = 0
+				c.delayMinRTTSeen = 0
+				delayElevated = false
+			} else {
+				// Queue is still draining or still growing: roll a fresh
+				// 5-window observation epoch while keeping delayBackoffActive=true
+				// so a one-off initial spike (e.g. 80->74ms flat) can rebase cleanly.
+				c.delayStartRTT = rtt
+				c.delayMinRTTSeen = rtt
+				c.delayStreak = 1
+			}
 		}
 	}
 
