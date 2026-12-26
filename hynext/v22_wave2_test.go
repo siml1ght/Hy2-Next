@@ -246,6 +246,15 @@ func TestWave2_ShareURIValidateRoundTrip(t *testing.T) {
 		{"invalid port 0", "example.org:0", 2, "tcp", true},
 		{"invalid pool 9", "example.org:443", 9, "tcp", true},
 		{"invalid transport", "example.org:443", 2, "other", true},
+		{"invalid port plus", "example.com:+443", 2, "tcp", true},
+		{"invalid port leading zero", "example.com:0443", 2, "tcp", true},
+		{"invalid host space", "bad host:443", 2, "tcp", true},
+		{"invalid host leading space", " example.com:443", 2, "tcp", true},
+		{"invalid host query", "a?obfs=0:443", 2, "tcp", true},
+		{"invalid host frag", "a#frag:443", 2, "tcp", true},
+		{"invalid host slash", "a/path:443", 2, "tcp", true},
+		{"invalid host at", "a@b.com:443", 2, "tcp", true},
+		{"invalid bracketed domain", "[example.com]:443", 2, "tcp", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -370,4 +379,124 @@ func TestWave2_QoSReorderDoesNotTriggerReplayWindow(t *testing.T) {
 	cancel()
 	mux.close()
 	<-mux.SendDone()
+}
+
+func TestWave2_AdaptiveCCRouteShiftNoCollapse(t *testing.T) {
+	// Case A: +20ms shift (30ms -> 50ms) stays within RU->EU jitter threshold; no collapse.
+	cc := NewAdaptiveHumanCC(22_500_000, 22_500_000)
+	base := monotime.Now()
+	cc.mu.Lock()
+	cc.windowStart = base
+	cc.ackedBytes = 6_750_000
+	cc.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	now := base.Add(600 * time.Millisecond)
+	for range 44 {
+		cc.ackedBytes = uint64(float64(cc.targetRateBps) * 0.3)
+		cc.lostBytes = 0
+		cc.recomputeRateLocked(50*time.Millisecond, now)
+		now = now.Add(300 * time.Millisecond)
+	}
+	rateA := cc.targetRateBps
+	cc.mu.Unlock()
+	if rateA != 22_500_000 {
+		t.Fatalf("+20ms route shift collapsed rate to %d B/s (want 22500000)", rateA)
+	}
+
+	// Case B: +40ms flat route shift (30ms -> 70ms, 0% loss) must rebase minRTT
+	// after delayRouteShiftWindows and never collapse below 100 Mbps (12.5 MB/s).
+	cc2 := NewAdaptiveHumanCC(22_500_000, 22_500_000)
+	cc2.mu.Lock()
+	cc2.windowStart = base
+	cc2.ackedBytes = 6_750_000
+	cc2.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	now = base.Add(600 * time.Millisecond)
+	minSeenRate := cc2.targetRateBps
+	for range 15 {
+		cc2.ackedBytes = uint64(float64(cc2.targetRateBps) * 0.3)
+		cc2.lostBytes = 0
+		cc2.recomputeRateLocked(70*time.Millisecond, now)
+		if cc2.targetRateBps < minSeenRate {
+			minSeenRate = cc2.targetRateBps
+		}
+		now = now.Add(300 * time.Millisecond)
+	}
+	rebasedMin := cc2.minRTT
+	cc2.mu.Unlock()
+	if rebasedMin != 70*time.Millisecond {
+		t.Fatalf("expected minRTT to rebase to 70ms after flat route shift, got %v", rebasedMin)
+	}
+	if minSeenRate < 12_500_000 {
+		t.Fatalf("route shift dropped rate too low: %d B/s (want >= 12500000)", minSeenRate)
+	}
+}
+
+func TestWave2_AdaptiveCCMinRTTNotPollutedDuringBufferbloat(t *testing.T) {
+	cc := NewAdaptiveHumanCC(15_000_000, 22_500_000)
+	base := monotime.Now()
+	cc.mu.Lock()
+	cc.windowStart = base
+	cc.ackedBytes = 4_000_000
+	cc.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	if cc.minRTT != 30*time.Millisecond {
+		cc.mu.Unlock()
+		t.Fatalf("expected initial minRTT=30ms, got %v", cc.minRTT)
+	}
+	// Real draining queue (90ms -> 84ms -> 78ms -> 72ms) spanning past minRTTWindow.
+	rtts := []time.Duration{90 * time.Millisecond, 84 * time.Millisecond, 78 * time.Millisecond, 72 * time.Millisecond}
+	tCur := base.Add(600 * time.Millisecond)
+	for i, r := range rtts {
+		if i == 2 {
+			tCur = base.Add(minRTTWindow + time.Second)
+		}
+		cc.ackedBytes = 2_000_000
+		cc.lostBytes = 0
+		cc.recomputeRateLocked(r, tCur)
+		tCur = tCur.Add(300 * time.Millisecond)
+	}
+	gotMin := cc.minRTT
+	cc.mu.Unlock()
+	if gotMin != 30*time.Millisecond {
+		t.Fatalf("minRTT was polluted during active queue drain: got %v, want 30ms", gotMin)
+	}
+}
+
+func TestWave2_DGQueueHiStreakResetWhenLoEmpty(t *testing.T) {
+	q := newDGSendQueue()
+	ctx := context.Background()
+	for range 10 {
+		q.Push(dgSendItem{streamID: 1, interactive: true, plain: []byte("V")})
+		if _, ok := q.Pop(ctx); !ok {
+			t.Fatal("expected hi item")
+		}
+	}
+	q.Push(dgSendItem{streamID: 1, interactive: false, plain: []byte("B")})
+	q.Push(dgSendItem{streamID: 1, interactive: true, plain: []byte("V")})
+	first, ok := q.Pop(ctx)
+	if !ok || !first.interactive {
+		t.Fatalf("expected interactive item first after empty lo, got interactive=%v ok=%v", first.interactive, ok)
+	}
+}
+
+func TestWave2_ShareURICanonicalDefaults(t *testing.T) {
+	p := ClientProfile{
+		ServerAddr:   "example.org:443",
+		PSK:          "example-only-psk",
+		Transport:    " AUTO ",
+		Fingerprint:  " Auto ",
+		QUICObfsMode: " RAW ",
+		UDPPortRange: " 19400-19499 ",
+		QUICObfs:     true,
+		BurstSmear:   true,
+		SendHello:    true,
+		Mux:          true,
+		TLSDesync:    true,
+		MimicHop:     true,
+	}
+	uri, err := p.FormatShareURI()
+	if err != nil {
+		t.Fatalf("FormatShareURI: %v", err)
+	}
+	if uri != "hynext://example-only-psk@example.org:443?udp_range=19400-19499" {
+		t.Fatalf("expected canonical URI omitting defaults, got %q", uri)
+	}
 }

@@ -19,8 +19,10 @@ const (
 	defaultMaxRateBps      = 180 * bytesPerMbps    // 180 Mbps stable ceiling
 	pacerMaxBurstPackets   = 16
 	minRTTWindow           = 12 * time.Second
-	queueDelayAbsThreshold = 15 * time.Millisecond
-	queueDelayRelFactor    = 1.25
+	queueDelayAbsThreshold = 25 * time.Millisecond
+	queueDelayRelFactor    = 1.35
+	delayRouteShiftWindows = 5
+	delayDropDelta         = 5 * time.Millisecond
 )
 
 var configuredMaxRateBps atomic.Uint64
@@ -68,6 +70,9 @@ type AdaptiveHumanCC struct {
 	minRTT             time.Duration
 	minRTTUpdatedAt    monotime.Time
 	delayBackoffActive bool
+	delayStreak        int
+	delayStartRTT      time.Duration
+	delayMinRTTSeen    time.Duration
 	largestSentPacket  congestion.PacketNumber
 	recoveryEndPacket congestion.PacketNumber
 	hasRecoveryEpoch  bool
@@ -215,7 +220,13 @@ func (c *AdaptiveHumanCC) updateMinRTTLocked(rtt time.Duration, now monotime.Tim
 	if rtt <= 0 {
 		return
 	}
-	if c.minRTT == 0 || rtt <= c.minRTT || now.Sub(c.minRTTUpdatedAt) >= minRTTWindow {
+	if c.minRTT == 0 || rtt <= c.minRTT {
+		c.minRTT = rtt
+		c.minRTTUpdatedAt = now
+		return
+	}
+	// Do not overwrite minRTT on window expiry while actively draining a queue.
+	if !c.delayBackoffActive && now.Sub(c.minRTTUpdatedAt) >= minRTTWindow {
 		c.minRTT = rtt
 		c.minRTTUpdatedAt = now
 	}
@@ -260,13 +271,45 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 	}
 
 	if delayElevated {
+		if c.delayStreak == 0 {
+			c.delayStartRTT = rtt
+			c.delayMinRTTSeen = rtt
+		} else if rtt < c.delayMinRTTSeen {
+			c.delayMinRTTSeen = rtt
+		}
+		c.delayStreak++
+		// If backing off for several consecutive windows does not reduce RTT
+		// under low loss, treat it as a baseline route shift rather than bufferbloat.
+		if c.delayStreak >= delayRouteShiftWindows && lossRatio < 0.02 && c.delayMinRTTSeen > c.delayStartRTT-delayDropDelta {
+			c.minRTT = c.delayMinRTTSeen
+			c.minRTTUpdatedAt = now
+			c.delayStreak = 0
+			c.delayBackoffActive = false
+			c.delayStartRTT = 0
+			c.delayMinRTTSeen = 0
+			delayElevated = false
+		}
+	}
+
+	if delayElevated {
 		// Suspend upward probing when queueing delay grows above baseline minRTT
 		// to prevent bufferbloat while preserving gainWave/jitterMult stealth.
 		c.slowStart = false
 		c.delayBackoffActive = true
-		c.targetRateBps = uint64(float64(c.targetRateBps) * 0.90)
+		backedOff := uint64(float64(c.targetRateBps) * 0.90)
+		// Under low loss, avoid collapsing far below actually delivered goodput.
+		if lossRatio < 0.02 && measuredBps > 0 {
+			delayFloor := max(c.minRateBps, uint64(float64(measuredBps)*0.80))
+			if backedOff < delayFloor {
+				backedOff = delayFloor
+			}
+		}
+		c.targetRateBps = backedOff
 	} else {
+		c.delayStreak = 0
 		c.delayBackoffActive = false
+		c.delayStartRTT = 0
+		c.delayMinRTTSeen = 0
 		if measuredBps > c.targetRateBps {
 			c.targetRateBps = uint64(float64(c.targetRateBps)*0.5 + float64(measuredBps)*0.5)
 		} else if lossRatio < 0.05 {

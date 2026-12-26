@@ -149,8 +149,21 @@ func (p *ClientProfile) Validate() error {
 		return fmt.Errorf("hynext: ServerAddr must be host:port: %w", err)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
 		return fmt.Errorf("hynext: invalid URI port %q", portStr)
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '?' || c == '#' || c == '@' || c == '%' {
+			return fmt.Errorf("hynext: invalid URI host %q", host)
+		}
+	}
+	if strings.HasPrefix(p.ServerAddr, "[") && net.ParseIP(host) == nil {
+		return fmt.Errorf("hynext: bracketed host must be an IP literal (got %q)", host)
+	}
+	canonAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	if u, err := url.Parse(URIScheme + "://u@" + canonAddr); err != nil || u.Host != canonAddr {
+		return fmt.Errorf("hynext: invalid URI ServerAddr %q", p.ServerAddr)
 	}
 	if mode := strings.ToLower(strings.TrimSpace(p.QUICObfsMode)); mode != "" {
 		switch ObfsMode(mode) {
@@ -192,18 +205,25 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	if err := p.Validate(); err != nil {
 		return "", err
 	}
+	host, portStr, _ := net.SplitHostPort(p.ServerAddr)
+	canonAddr := net.JoinHostPort(host, portStr)
+	fp := strings.ToLower(strings.TrimSpace(p.Fingerprint))
+	tr := strings.ToLower(strings.TrimSpace(p.Transport))
+	mode := strings.ToLower(strings.TrimSpace(p.QUICObfsMode))
+	udpRange := strings.TrimSpace(p.UDPPortRange)
+
 	q := url.Values{}
 	if p.SNI != "" {
 		q.Set("sni", p.SNI)
 	}
-	if p.Fingerprint != "" && p.Fingerprint != "auto" {
-		q.Set("fp", p.Fingerprint)
+	if fp != "" && fp != "auto" {
+		q.Set("fp", fp)
 	}
-	if p.Transport != "" && p.Transport != "auto" {
-		q.Set("transport", p.Transport)
+	if tr != "" && tr != "auto" {
+		q.Set("transport", tr)
 	}
-	if p.UDPPortRange != "" {
-		q.Set("udp_range", p.UDPPortRange)
+	if udpRange != "" {
+		q.Set("udp_range", udpRange)
 	}
 	if p.PoolSize > 0 && p.PoolSize != 2 {
 		q.Set("pool", strconv.Itoa(p.PoolSize))
@@ -217,8 +237,8 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	if p.QUICObfsPSK != "" {
 		q.Set("obfs_psk", p.QUICObfsPSK)
 	}
-	if p.QUICObfsMode != "" && p.QUICObfsMode != string(ObfsModeRaw) {
-		q.Set("obfs_mode", p.QUICObfsMode)
+	if mode != "" && mode != string(ObfsModeRaw) {
+		q.Set("obfs_mode", mode)
 	}
 	if !p.BurstSmear {
 		q.Set("smear", "0")
@@ -243,7 +263,7 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	u := &url.URL{
 		Scheme:   URIScheme,
 		User:     url.User(p.PSK),
-		Host:     p.ServerAddr,
+		Host:     canonAddr,
 		RawQuery: q.Encode(),
 		Fragment: p.Name,
 	}

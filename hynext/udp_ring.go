@@ -510,7 +510,11 @@ func (q *dgSendQueue) Pop(ctx context.Context) (dgSendItem, bool) {
 			q.hi[q.hiHead] = dgSendItem{}
 			q.hiHead = (q.hiHead + 1) % len(q.hi)
 			q.hiCount--
-			q.hiStreak++
+			if q.loCount > 0 {
+				q.hiStreak++
+			} else {
+				q.hiStreak = 0
+			}
 			q.mu.Unlock()
 			return item, true
 		}
@@ -672,12 +676,14 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 	plain := make([]byte, streamIDSize+len(frame))
 	binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
 	copy(plain[streamIDSize:], frame)
-	m.sendRing.Push(dgSendItem{
+	if !m.sendRing.Push(dgSendItem{
 		streamID:    streamID,
 		enqueuedAt:  time.Now(),
 		interactive: isInteractiveUDPFrame(frame),
 		plain:       plain,
-	})
+	}) {
+		return ErrMuxClosed
+	}
 	return nil
 }
 
