@@ -55,14 +55,14 @@ func (r *udpResolver) resolve(ctx context.Context, target string, blockPrivate b
 	if err != nil || port < 1 || port > 65535 {
 		return nil, ErrInvalidTarget
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if blockPrivate {
-			addr, ok := netip.AddrFromSlice(ip)
-			if !ok || isPrivateOrSpecialIP(addr) {
-				return nil, ErrPrivateTarget
-			}
+	if ap, err := netip.ParseAddr(host); err == nil {
+		if blockPrivate && isPrivateOrSpecialIP(ap) {
+			return nil, ErrPrivateTarget
 		}
-		return &net.UDPAddr{IP: ip, Port: port}, nil
+		if ap.Zone() != "" {
+			return &net.UDPAddr{IP: ap.AsSlice(), Port: port, Zone: ap.Zone()}, nil
+		}
+		return &net.UDPAddr{IP: ap.Unmap().AsSlice(), Port: port}, nil
 	}
 
 	now := time.Now()
@@ -91,7 +91,7 @@ func (r *udpResolver) resolve(ctx context.Context, target string, blockPrivate b
 	if blockPrivate {
 		for _, candidate := range ips {
 			addr, ok := netip.AddrFromSlice(candidate.IP)
-			if !ok || isPrivateOrSpecialIP(addr) {
+			if !ok || candidate.Zone != "" || isPrivateOrSpecialIP(addr) {
 				return nil, ErrPrivateTarget
 			}
 		}
@@ -360,7 +360,7 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 		}
 		if s.cfg.BlockPrivateTargets {
 			addr, ok := netip.AddrFromSlice(raddr.IP)
-			if !ok || isPrivateOrSpecialIP(addr) {
+			if !ok || raddr.Zone != "" || isPrivateOrSpecialIP(addr) {
 				return
 			}
 		}

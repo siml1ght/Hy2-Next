@@ -50,7 +50,7 @@ var (
 )
 
 func isPrivateOrSpecialIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -108,7 +108,7 @@ func resolvePublicTarget(ctx context.Context, target string) (string, error) {
 	var chosen netip.Addr
 	for _, candidate := range ips {
 		addr, ok := netip.AddrFromSlice(candidate.IP)
-		if !ok || isPrivateOrSpecialIP(addr) {
+		if !ok || candidate.Zone != "" || isPrivateOrSpecialIP(addr) {
 			return "", ErrPrivateTarget
 		}
 		addr = addr.Unmap()

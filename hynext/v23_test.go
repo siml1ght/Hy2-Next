@@ -215,6 +215,10 @@ func TestV23_BlockPrivateTargetsSSRF(t *testing.T) {
 		"64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1", "64:ff9b:1::10.0.0.1",
 		"::127.0.0.1", "::ffff:0:127.0.0.1", "fec0::1", "2002:a9fe:a9fe::1",
 		"2001::1", "100::1", "2001:db8::1",
+		"64:ff9b::169.254.169.254%eth0", "64:ff9b::127.0.0.1%lo", "64:ff9b:1::10.0.0.1%eth0",
+		"::127.0.0.1%lo", "::ffff:0:127.0.0.1%eth0", "fec0::1%eth0", "2002:a9fe:a9fe::1%eth0",
+		"2001::1%eth0", "100::1%eth0", "2001:db8::1%eth0",
+		"2606:4700:4700::1111%eth0", "::ffff:1.1.1.1%eth0",
 	}
 	for _, s := range privateIPs {
 		addr := netip.MustParseAddr(s)
@@ -244,6 +248,16 @@ func TestV23_BlockPrivateTargetsSSRF(t *testing.T) {
 	if _, err := srv.dialTarget(context.Background(), "[::ffff:169.254.169.254]:80"); !errors.Is(err, ErrPrivateTarget) {
 		t.Fatalf("expected ErrPrivateTarget for IPv4-mapped metadata, got %v", err)
 	}
+	for _, target := range []string{
+		"[64:ff9b::169.254.169.254%eth0]:80",
+		"[fec0::1%eth0]:80",
+		"[::127.0.0.1%lo]:80",
+		"[2606:4700:4700::1111%eth0]:443",
+	} {
+		if _, err := resolvePublicTarget(context.Background(), target); !errors.Is(err, ErrPrivateTarget) {
+			t.Fatalf("expected ErrPrivateTarget for %s, got %v", target, err)
+		}
+	}
 
 	// UDP resolver block.
 	var r udpResolver
@@ -252,6 +266,14 @@ func TestV23_BlockPrivateTargetsSSRF(t *testing.T) {
 	}
 	if _, err := r.resolve(context.Background(), "[::ffff:10.0.0.1]:53", true); !errors.Is(err, ErrPrivateTarget) {
 		t.Fatalf("expected ErrPrivateTarget for UDP mapped private IP, got %v", err)
+	}
+	for _, target := range []string{
+		"[64:ff9b::169.254.169.254%eth0]:53",
+		"[fec0::1%eth0]:53",
+	} {
+		if _, err := r.resolve(context.Background(), target, true); !errors.Is(err, ErrPrivateTarget) {
+			t.Fatalf("expected ErrPrivateTarget for UDP %s, got %v", target, err)
+		}
 	}
 }
 
