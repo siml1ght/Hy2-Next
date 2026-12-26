@@ -29,12 +29,24 @@ const (
 var ErrPrivateTarget = errors.New("hynext: target resolves to private or reserved IP")
 
 var (
-	specialPrefixCGNAT     = netip.MustParsePrefix("100.64.0.0/10")
-	specialPrefixZero      = netip.MustParsePrefix("0.0.0.0/8")
-	specialPrefixIETFProto = netip.MustParsePrefix("192.0.0.0/24")
-	specialPrefixBench     = netip.MustParsePrefix("198.18.0.0/15")
-	specialPrefixReserved  = netip.MustParsePrefix("240.0.0.0/4")
-	specialAddrBroadcast   = netip.MustParseAddr("255.255.255.255")
+	specialPrefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	specialPrefixZero       = netip.MustParsePrefix("0.0.0.0/8")
+	specialPrefixIETFProto  = netip.MustParsePrefix("192.0.0.0/24")
+	specialPrefixTestNet1   = netip.MustParsePrefix("192.0.2.0/24")
+	specialPrefixBench      = netip.MustParsePrefix("198.18.0.0/15")
+	specialPrefixTestNet2   = netip.MustParsePrefix("198.51.100.0/24")
+	specialPrefixTestNet3   = netip.MustParsePrefix("203.0.113.0/24")
+	specialPrefixReserved   = netip.MustParsePrefix("240.0.0.0/4")
+	specialAddrBroadcast    = netip.MustParseAddr("255.255.255.255")
+	specialPrefixNAT64WK    = netip.MustParsePrefix("64:ff9b::/96")
+	specialPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	specialPrefixV4Compat   = netip.MustParsePrefix("::/96")
+	specialPrefixSIIT       = netip.MustParsePrefix("::ffff:0:0:0/96")
+	specialPrefixSiteLocal  = netip.MustParsePrefix("fec0::/10")
+	specialPrefix6to4       = netip.MustParsePrefix("2002::/16")
+	specialPrefixTeredo     = netip.MustParsePrefix("2001::/32")
+	specialPrefixDiscard6   = netip.MustParsePrefix("100::/64")
+	specialPrefixDoc6       = netip.MustParsePrefix("2001:db8::/32")
 )
 
 func isPrivateOrSpecialIP(addr netip.Addr) bool {
@@ -48,16 +60,25 @@ func isPrivateOrSpecialIP(addr netip.Addr) bool {
 		return true
 	}
 	if addr.Is4() {
-		if addr == specialAddrBroadcast ||
+		return addr == specialAddrBroadcast ||
 			specialPrefixZero.Contains(addr) ||
 			specialPrefixCGNAT.Contains(addr) ||
 			specialPrefixIETFProto.Contains(addr) ||
+			specialPrefixTestNet1.Contains(addr) ||
 			specialPrefixBench.Contains(addr) ||
-			specialPrefixReserved.Contains(addr) {
-			return true
-		}
+			specialPrefixTestNet2.Contains(addr) ||
+			specialPrefixTestNet3.Contains(addr) ||
+			specialPrefixReserved.Contains(addr)
 	}
-	return false
+	return specialPrefixNAT64WK.Contains(addr) ||
+		specialPrefixNAT64Local.Contains(addr) ||
+		specialPrefixV4Compat.Contains(addr) ||
+		specialPrefixSIIT.Contains(addr) ||
+		specialPrefixSiteLocal.Contains(addr) ||
+		specialPrefix6to4.Contains(addr) ||
+		specialPrefixTeredo.Contains(addr) ||
+		specialPrefixDiscard6.Contains(addr) ||
+		specialPrefixDoc6.Contains(addr)
 }
 
 // resolvePublicTarget resolves target once and returns a pinned IP:port literal

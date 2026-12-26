@@ -378,11 +378,11 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 	defer cancel()
 
 	obfs := len(opts.ObfsPSK) > 0
-	if obfs && opts.ObfsMode != "" && opts.ObfsMode != ObfsModeRaw && opts.ObfsMode != ObfsModeSTUN {
+	if obfs && opts.ObfsMode != "" && opts.ObfsMode != ObfsModeRaw && opts.ObfsMode != ObfsModeSTUN && opts.ObfsMode != ObfsModeDTLS {
 		if opts.PacketConn != nil {
 			_ = opts.PacketConn.Close()
 		}
-		return nil, fmt.Errorf("hynext: unsupported client obfs mode %q (use raw or stun)", opts.ObfsMode)
+		return nil, fmt.Errorf("hynext: unsupported client obfs mode %q (use raw, stun, or dtls)", opts.ObfsMode)
 	}
 
 	tlsCfg := ClientQUICTLSConfig(opts.ServerName, opts.Insecure)

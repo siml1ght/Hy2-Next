@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -42,7 +43,8 @@ func main() {
 	statsInterval := flag.Duration("stats-interval", 60*time.Second, "Periodic server stats log interval (0 disables)")
 	flag.Parse()
 
-	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(*quicObfsMode)); err != nil {
+	normalizedObfsMode := strings.ToLower(strings.TrimSpace(*quicObfsMode))
+	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(normalizedObfsMode)); err != nil {
 		log.Fatalf("hynext-server: %v", err)
 	}
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
@@ -215,8 +217,8 @@ func main() {
 	if users != nil {
 		userCount = users.Count()
 	}
-	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, profile=%s, mode=%s, hop=%d, smear=%v, users=%d, decoy=%q)",
-		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, *quicObfsMode, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, userCount, *decoyUpstream)
+	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, profile=%s, mode=%s, hop=%d, smear=%v, block_private=%v, users=%d, decoy=%q)",
+		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, normalizedObfsMode, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, *blockPrivate, userCount, *decoyUpstream)
 
 	var wg sync.WaitGroup
 	if qLn != nil {

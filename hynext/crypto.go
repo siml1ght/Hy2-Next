@@ -417,14 +417,26 @@ func (c *AEADFrameConn) ApplyTLSBinding(binding []byte) error {
 		S2CNonceBase: c.recvNonceBase,
 	}
 	bound := BindSessionKeys(cur, binding)
+	clear(cur.C2SKey[:])
+	clear(cur.S2CKey[:])
+	clear(cur.C2SNonceBase[:])
+	clear(cur.S2CNonceBase[:])
 	// BindSessionKeys mixes C2SKey with c2s label and S2CKey with s2c label;
 	// keep direction symmetric by mixing send/recv with identical per-key binding.
 	sendAEAD, err := newAES256GCM(bound.C2SKey)
 	if err != nil {
+		clear(bound.C2SKey[:])
+		clear(bound.S2CKey[:])
+		clear(bound.C2SNonceBase[:])
+		clear(bound.S2CNonceBase[:])
 		return err
 	}
 	recvAEAD, err := newAES256GCM(bound.S2CKey)
 	if err != nil {
+		clear(bound.C2SKey[:])
+		clear(bound.S2CKey[:])
+		clear(bound.C2SNonceBase[:])
+		clear(bound.S2CNonceBase[:])
 		return err
 	}
 	clear(c.sendKey[:])

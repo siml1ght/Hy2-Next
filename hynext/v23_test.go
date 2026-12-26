@@ -210,8 +210,11 @@ func TestV23_BlockPrivateTargetsSSRF(t *testing.T) {
 		"10.0.0.1", "172.16.0.1", "192.168.1.1",
 		"169.254.169.254", "fe80::1",
 		"100.64.0.1", "0.0.0.0", "255.255.255.255",
-		"192.0.0.1", "198.18.0.1", "240.0.0.1",
+		"192.0.0.1", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "240.0.0.1",
 		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.1.2.3",
+		"64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1", "64:ff9b:1::10.0.0.1",
+		"::127.0.0.1", "::ffff:0:127.0.0.1", "fec0::1", "2002:a9fe:a9fe::1",
+		"2001::1", "100::1", "2001:db8::1",
 	}
 	for _, s := range privateIPs {
 		addr := netip.MustParseAddr(s)
@@ -296,4 +299,40 @@ func TestV23_ClientTLSConfigALPNParity(t *testing.T) {
 	if len(cfg.NextProtos) != 2 || cfg.NextProtos[0] != "h2" || cfg.NextProtos[1] != "http/1.1" {
 		t.Fatalf("expected ALPN [h2 http/1.1], got %v", cfg.NextProtos)
 	}
+}
+
+func TestV23_DialQUICWithOptionsAcceptsDTLSMode(t *testing.T) {
+	psk := []byte("v23-dial-dtls-options-psk-0123456789")
+	sTLSCfg, err := ServerQUICTLSConfig("", "", "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer SetDefaultObfsMode(ObfsModeRaw)
+	if err := SetDefaultObfsMode(ObfsModeAuto); err != nil {
+		t.Fatal(err)
+	}
+	qLn, err := ListenQUICWithObfs("127.0.0.1:0", sTLSCfg, psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qLn.Close()
+	go func() {
+		conn, err := qLn.Accept(context.Background())
+		if err == nil {
+			_ = conn.CloseWithError(0, "")
+		}
+	}()
+
+	conn, err := DialQUICWithOptions(context.Background(), QUICDialOptions{
+		Addr:       qLn.Addr().String(),
+		ServerName: "example.com",
+		Insecure:   true,
+		ObfsPSK:    psk,
+		ObfsMode:   ObfsModeDTLS,
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("DialQUICWithOptions with ObfsModeDTLS failed: %v", err)
+	}
+	_ = conn.Close()
 }
