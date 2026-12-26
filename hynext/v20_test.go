@@ -134,7 +134,7 @@ func TestObfsModeAutoPeerSwitchesRawToSTUN(t *testing.T) {
 	if err != nil || string(recvBuf[:n]) != "hello-raw" {
 		t.Fatalf("server raw read: %q %v", recvBuf[:n], err)
 	}
-	if server.peerUsesSTUN(from) {
+	if m, _ := server.peerModeAndSeq(from); m == obfsModeSTUNInt {
 		t.Fatal("expected peer to be tracked as raw")
 	}
 	if _, err := server.WriteTo([]byte("reply-raw"), from); err != nil {
@@ -154,7 +154,7 @@ func TestObfsModeAutoPeerSwitchesRawToSTUN(t *testing.T) {
 	if err != nil || string(recvBuf[:n]) != "hello-stun" {
 		t.Fatalf("server stun read: %q %v", recvBuf[:n], err)
 	}
-	if !server.peerUsesSTUN(from) {
+	if m, _ := server.peerModeAndSeq(from); m != obfsModeSTUNInt {
 		t.Fatal("expected peer to switch to stun")
 	}
 	if _, err := server.WriteTo([]byte("reply-stun"), from); err != nil {

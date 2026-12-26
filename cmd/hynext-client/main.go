@@ -22,7 +22,7 @@ func main() {
 	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Optional shared PSK for QUIC UDP obfs (defaults to PSK)")
-	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw or stun (must match server)")
+	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw, stun, or dtls (must match server)")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
@@ -77,8 +77,8 @@ func main() {
 	if mode == "" {
 		mode = string(hynext.ObfsModeRaw)
 	}
-	if mode != string(hynext.ObfsModeRaw) && mode != string(hynext.ObfsModeSTUN) {
-		log.Fatalf("hynext-client: unsupported -quic-obfs-mode %q (use raw or stun)", *quicObfsMode)
+	if mode != string(hynext.ObfsModeRaw) && mode != string(hynext.ObfsModeSTUN) && mode != string(hynext.ObfsModeDTLS) {
+		log.Fatalf("hynext-client: unsupported -quic-obfs-mode %q (use raw, stun, or dtls)", *quicObfsMode)
 	}
 	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(mode)); err != nil {
 		log.Fatalf("hynext-client: %v", err)
@@ -95,6 +95,9 @@ func main() {
 	}
 	if psk == "" {
 		log.Fatal("hynext-client: PSK is required (-psk or HYNEXT_PSK)")
+	}
+	if len(psk) < 16 {
+		log.Printf("hynext-client: WARNING: PSK is shorter than 16 bytes (%d B); use at least 32 random bytes", len(psk))
 	}
 
 	var profile *hynext.MimicProfile

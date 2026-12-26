@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,80 @@ const (
 	defaultQueueBytes      = 64 << 20
 	defaultShutdownTimeout = 2 * time.Second
 )
+
+// ErrPrivateTarget is returned when BlockPrivateTargets rejects a private,
+// loopback, link-local, or reserved destination IP.
+var ErrPrivateTarget = errors.New("hynext: target resolves to private or reserved IP")
+
+var (
+	specialPrefixCGNAT     = netip.MustParsePrefix("100.64.0.0/10")
+	specialPrefixZero      = netip.MustParsePrefix("0.0.0.0/8")
+	specialPrefixIETFProto = netip.MustParsePrefix("192.0.0.0/24")
+	specialPrefixBench     = netip.MustParsePrefix("198.18.0.0/15")
+	specialPrefixReserved  = netip.MustParsePrefix("240.0.0.0/4")
+	specialAddrBroadcast   = netip.MustParseAddr("255.255.255.255")
+)
+
+func isPrivateOrSpecialIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	if addr.Is4() {
+		if addr == specialAddrBroadcast ||
+			specialPrefixZero.Contains(addr) ||
+			specialPrefixCGNAT.Contains(addr) ||
+			specialPrefixIETFProto.Contains(addr) ||
+			specialPrefixBench.Contains(addr) ||
+			specialPrefixReserved.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePublicTarget resolves target once and returns a pinned IP:port literal
+// only if EVERY returned address is globally routable (prevents DNS rebinding TOCTOU).
+func resolvePublicTarget(ctx context.Context, target string) (string, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil || host == "" {
+		return "", ErrInvalidTarget
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", ErrInvalidTarget
+	}
+	if ap, err := netip.ParseAddr(host); err == nil {
+		if isPrivateOrSpecialIP(ap) {
+			return "", ErrPrivateTarget
+		}
+		return net.JoinHostPort(ap.Unmap().String(), strconv.Itoa(port)), nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
+		return "", ErrInvalidTarget
+	}
+	var chosen netip.Addr
+	for _, candidate := range ips {
+		addr, ok := netip.AddrFromSlice(candidate.IP)
+		if !ok || isPrivateOrSpecialIP(addr) {
+			return "", ErrPrivateTarget
+		}
+		addr = addr.Unmap()
+		if !chosen.IsValid() || (chosen.Is6() && addr.Is4()) {
+			chosen = addr
+		}
+	}
+	return net.JoinHostPort(chosen.String(), strconv.Itoa(port)), nil
+}
 
 func validateTarget(target string) error {
 	host, portStr, err := net.SplitHostPort(target)
@@ -42,9 +117,10 @@ type ProxyServerConfig struct {
 	Profile          *MimicProfile
 	HopProfiles      []*MimicProfile
 	HopDuration      time.Duration
-	HopBytes         uint64
-	BurstSmear       bool
-	MaxClockSkew     time.Duration
+	HopBytes            uint64
+	BurstSmear          bool
+	BlockPrivateTargets bool
+	MaxClockSkew        time.Duration
 	HandshakeTimeout time.Duration
 	IOTimeout        time.Duration
 	DialTimeout      time.Duration
@@ -170,6 +246,13 @@ func (s *ProxyServer) dialTarget(parent context.Context, target string) (net.Con
 	defer func() { <-s.dials }()
 	ctx, cancel := context.WithTimeout(parent, s.cfg.DialTimeout)
 	defer cancel()
+	if s.cfg.BlockPrivateTargets {
+		pinned, err := resolvePublicTarget(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		target = pinned
+	}
 	if s.cfg.DialContext != nil {
 		return s.cfg.DialContext(ctx, "tcp", target)
 	}

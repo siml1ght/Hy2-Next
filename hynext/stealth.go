@@ -126,7 +126,10 @@ func NewReverseDecoyHandler(upstreamAddr string) func(net.Conn) {
 		}
 		defer up.Close()
 
-		const decoyTimeout = 10 * time.Second
+		const (
+			decoyTimeout      = 10 * time.Second
+			maxDecoyCopyBytes = 4 << 20 // 4 MiB cap per direction on unauthenticated decoy
+		)
 		_ = client.SetDeadline(time.Now().Add(decoyTimeout))
 		_ = up.SetDeadline(time.Now().Add(decoyTimeout))
 
@@ -134,7 +137,7 @@ func NewReverseDecoyHandler(upstreamAddr string) func(net.Conn) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(up, client)
+			_, _ = io.Copy(up, io.LimitReader(client, maxDecoyCopyBytes))
 			if tc, ok := up.(interface{ CloseWrite() error }); ok {
 				_ = tc.CloseWrite()
 			} else {
@@ -143,7 +146,7 @@ func NewReverseDecoyHandler(upstreamAddr string) func(net.Conn) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = io.Copy(client, up)
+			_, _ = io.Copy(client, io.LimitReader(up, maxDecoyCopyBytes))
 			// replayConn does not forward CloseWrite(); unblock the client->up
 			// copier promptly once the upstream finishes its HTTP response.
 			_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))

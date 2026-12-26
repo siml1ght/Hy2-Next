@@ -26,6 +26,11 @@ const (
 	obfsPeerTTL         = 15 * time.Minute
 
 	stunHeaderSize = 20 // RFC 5389 §6: type(2) + length(2) + magic cookie(4) + transaction ID(12)
+	dtlsHeaderSize = 13 // RFC 6347 §4.1: content_type(1) + version(2) + epoch(2) + seq(6) + length(2)
+
+	dtlsContentTypeAppData byte = 0x17
+	dtlsVersion12Major     byte = 0xfe
+	dtlsVersion12Minor     byte = 0xfd
 )
 
 // ObfsMode selects the outer UDP wire framing used by ObfsPacketConn v2.
@@ -38,15 +43,19 @@ const (
 	// length, magic cookie, random 12-byte transaction ID) before the IV so
 	// outer UDP packets resemble WebRTC/STUN traffic instead of white noise.
 	ObfsModeSTUN ObfsMode = "stun"
-	// ObfsModeAuto (server-side) accepts BOTH ObfsModeRaw and ObfsModeSTUN
-	// simultaneously on the same UDP socket and replies to each peer in the
-	// framing mode it last authenticated with.
+	// ObfsModeDTLS prepends a 13-byte RFC 6347 DTLS 1.2 Application Data record
+	// header (0x17, 0xfefd, epoch=1, monotonic 48-bit seq, length) before the IV.
+	ObfsModeDTLS ObfsMode = "dtls"
+	// ObfsModeAuto (server-side) accepts ObfsModeRaw, ObfsModeSTUN, and
+	// ObfsModeDTLS simultaneously on the same UDP socket and replies to each
+	// peer in the framing mode it last authenticated with.
 	ObfsModeAuto ObfsMode = "auto"
 )
 
 const (
 	obfsModeRawInt int32 = iota
 	obfsModeSTUNInt
+	obfsModeDTLSInt
 	obfsModeAutoInt
 )
 
@@ -56,10 +65,12 @@ func obfsModeToInt(mode ObfsMode) (int32, error) {
 		return obfsModeRawInt, nil
 	case ObfsModeSTUN:
 		return obfsModeSTUNInt, nil
+	case ObfsModeDTLS:
+		return obfsModeDTLSInt, nil
 	case ObfsModeAuto:
 		return obfsModeAutoInt, nil
 	default:
-		return 0, fmt.Errorf("hynext: unsupported obfs mode %q (use raw, stun, or auto)", mode)
+		return 0, fmt.Errorf("hynext: unsupported obfs mode %q (use raw, stun, dtls, or auto)", mode)
 	}
 }
 
@@ -67,6 +78,8 @@ func obfsIntToMode(v int32) ObfsMode {
 	switch v {
 	case obfsModeSTUNInt:
 		return ObfsModeSTUN
+	case obfsModeDTLSInt:
+		return ObfsModeDTLS
 	case obfsModeAutoInt:
 		return ObfsModeAuto
 	default:
@@ -98,8 +111,9 @@ func SetDefaultObfsMode(mode ObfsMode) error {
 }
 
 type peerModeEntry struct {
-	stun     bool
+	mode     int32
 	seenNano int64
+	txSeq    *atomic.Uint64
 }
 
 var obfsBufPool = sync.Pool{
@@ -124,6 +138,7 @@ type ObfsPacketConn struct {
 
 	peerMu    sync.RWMutex
 	peerModes map[string]peerModeEntry
+	dtlsTxSeq atomic.Uint64
 
 	hopEnabled   atomic.Bool
 	hopRange     PortRange
@@ -218,6 +233,7 @@ func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
 		block:      block,
 	}
 	o.mode.Store(defaultObfsMode.Load())
+	o.dtlsTxSeq.Store(uint64(cryptoRandInt(1, 1024)))
 	return o
 }
 
@@ -233,14 +249,14 @@ func (o *ObfsPacketConn) Mode() ObfsMode {
 	return obfsIntToMode(o.mode.Load())
 }
 
-func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, stun bool) {
+func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, mode int32) {
 	if addr == nil {
 		return
 	}
 	key := addr.String()
 	now := time.Now().UnixNano()
 	o.peerMu.RLock()
-	if e, ok := o.peerModes[key]; ok && e.stun == stun && now-e.seenNano < int64(time.Minute) {
+	if e, ok := o.peerModes[key]; ok && e.mode == mode && now-e.seenNano < int64(time.Minute) {
 		o.peerMu.RUnlock()
 		return
 	}
@@ -274,18 +290,59 @@ func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, stun bool) {
 			}
 		}
 	}
-	o.peerModes[key] = peerModeEntry{stun: stun, seenNano: now}
+	var seq *atomic.Uint64
+	if prev, ok := o.peerModes[key]; ok && prev.txSeq != nil {
+		seq = prev.txSeq
+	} else if mode == obfsModeDTLSInt {
+		seq = new(atomic.Uint64)
+		seq.Store(uint64(cryptoRandInt(1, 1024)))
+	}
+	o.peerModes[key] = peerModeEntry{mode: mode, seenNano: now, txSeq: seq}
 }
 
-func (o *ObfsPacketConn) peerUsesSTUN(addr net.Addr) bool {
+func (o *ObfsPacketConn) peerModeAndSeq(addr net.Addr) (int32, uint64) {
 	if addr == nil {
-		return false
+		return obfsModeRawInt, 0
 	}
 	key := addr.String()
 	o.peerMu.RLock()
 	e := o.peerModes[key]
 	o.peerMu.RUnlock()
-	return e.stun
+	if e.mode == obfsModeDTLSInt {
+		if e.txSeq != nil {
+			return obfsModeDTLSInt, e.txSeq.Add(1)
+		}
+		return obfsModeDTLSInt, o.dtlsTxSeq.Add(1)
+	}
+	return e.mode, 0
+}
+
+func isValidDTLSHeader(buf []byte, totalLen int) bool {
+	if totalLen <= dtlsHeaderSize+ObfsSaltSize+obfsPadLenSize {
+		return false
+	}
+	if buf[0] != dtlsContentTypeAppData || buf[1] != dtlsVersion12Major || buf[2] != dtlsVersion12Minor {
+		return false
+	}
+	if binary.BigEndian.Uint16(buf[3:5]) < 1 {
+		return false
+	}
+	return int(binary.BigEndian.Uint16(buf[11:13])) == totalLen-dtlsHeaderSize
+}
+
+func writeDTLSHeader(dst []byte, seq uint64, fragLen int) {
+	dst[0] = dtlsContentTypeAppData
+	dst[1] = dtlsVersion12Major
+	dst[2] = dtlsVersion12Minor
+	binary.BigEndian.PutUint16(dst[3:5], 1) // epoch = 1 (post-ChangeCipherSpec)
+	s := seq & 0x0000ffffffffffff
+	dst[5] = byte(s >> 40)
+	dst[6] = byte(s >> 32)
+	dst[7] = byte(s >> 24)
+	dst[8] = byte(s >> 16)
+	dst[9] = byte(s >> 8)
+	dst[10] = byte(s)
+	binary.BigEndian.PutUint16(dst[11:13], uint16(fragLen))
 }
 
 func isValidSTUNHeader(buf []byte, totalLen int) bool {
@@ -374,14 +431,23 @@ func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
 // WriteTo prepends a fresh 16-byte IV, adds randomized trailing padding (0..64 B
 // within MTU), and encrypts the datagram with AES-256-CTR.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	prefixLen := 0
+	wireMode := obfsModeRawInt
+	var dtlsSeq uint64
 	switch o.mode.Load() {
 	case obfsModeSTUNInt:
-		prefixLen = stunHeaderSize
+		wireMode = obfsModeSTUNInt
+	case obfsModeDTLSInt:
+		wireMode = obfsModeDTLSInt
+		dtlsSeq = o.dtlsTxSeq.Add(1)
 	case obfsModeAutoInt:
-		if o.peerUsesSTUN(addr) {
-			prefixLen = stunHeaderSize
-		}
+		wireMode, dtlsSeq = o.peerModeAndSeq(addr)
+	}
+	prefixLen := 0
+	switch wireMode {
+	case obfsModeSTUNInt:
+		prefixLen = stunHeaderSize
+	case obfsModeDTLSInt:
+		prefixLen = dtlsHeaderSize
 	}
 	padLen := 0
 	limit := 0
@@ -390,7 +456,7 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		limit = min(obfsMaxRandomPad, maxRoom)
 		padLen = cryptoRandInt(0, limit)
 	}
-	if prefixLen == stunHeaderSize {
+	if wireMode == obfsModeSTUNInt {
 		// RFC 5389 §6: Message Length MUST be a multiple of 4 bytes.
 		bodyLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
 		if rem := bodyLen % 4; rem != 0 {
@@ -415,16 +481,22 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		out = make([]byte, need)
 	}
 	encStart := 0
-	if prefixLen == stunHeaderSize {
+	fragLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+	switch wireMode {
+	case obfsModeSTUNInt:
 		// Valid 20-byte RFC 5389 STUN header with random type and transaction ID.
 		msgType := stunMsgTypes[cryptoRandInt(0, len(stunMsgTypes)-1)]
 		binary.BigEndian.PutUint16(out[0:2], msgType)
-		binary.BigEndian.PutUint16(out[2:4], uint16(ObfsSaltSize+obfsPadLenSize+len(p)+padLen))
+		binary.BigEndian.PutUint16(out[2:4], uint16(fragLen))
 		copy(out[4:8], stunMagicCookie[:])
 		if _, err := io.ReadFull(rand.Reader, out[8:20]); err != nil {
 			return 0, err
 		}
 		encStart = stunHeaderSize
+	case obfsModeDTLSInt:
+		// Authentic 13-byte RFC 6347 DTLS 1.2 Application Data header.
+		writeDTLSHeader(out[0:dtlsHeaderSize], dtlsSeq, fragLen)
+		encStart = dtlsHeaderSize
 	}
 	if _, err := io.ReadFull(rand.Reader, out[encStart:encStart+ObfsSaltSize]); err != nil {
 		return 0, err
@@ -449,8 +521,11 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	mode := o.mode.Load()
 	maxPrefix := 0
-	if mode == obfsModeSTUNInt || mode == obfsModeAutoInt {
+	switch mode {
+	case obfsModeSTUNInt, obfsModeAutoInt:
 		maxPrefix = stunHeaderSize
+	case obfsModeDTLSInt:
+		maxPrefix = dtlsHeaderSize
 	}
 	// Account for up to +3B alignment padding on maximal STUN packets.
 	need := maxPrefix + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad + 4
@@ -488,14 +563,20 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if len(scratch) < n {
 				scratch = make([]byte, n)
 			}
+			if isValidDTLSHeader(buf, n) {
+				if nPayload, ok := o.tryDecrypt(buf[dtlsHeaderSize:n], scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, obfsModeDTLSInt)
+					return nPayload, o.restoreCanonicalAddr(addr), nil
+				}
+			}
 			if isValidSTUNHeader(buf, n) {
 				if nPayload, ok := o.tryDecrypt(buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
-					o.recordPeerMode(addr, true)
+					o.recordPeerMode(addr, obfsModeSTUNInt)
 					return nPayload, o.restoreCanonicalAddr(addr), nil
 				}
 			}
 			if nPayload, ok := o.tryDecrypt(buf[:n], scratch, p, checkQUIC); ok {
-				o.recordPeerMode(addr, false)
+				o.recordPeerMode(addr, obfsModeRawInt)
 				return nPayload, o.restoreCanonicalAddr(addr), nil
 			}
 			o.droppedProbes.Add(1)
@@ -503,20 +584,30 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 
 		prefixLen := 0
-		if curMode == obfsModeSTUNInt {
+		switch curMode {
+		case obfsModeSTUNInt:
 			prefixLen = stunHeaderSize
+		case obfsModeDTLSInt:
+			prefixLen = dtlsHeaderSize
 		}
 		if n <= prefixLen+ObfsSaltSize+obfsPadLenSize {
 			o.droppedProbes.Add(1)
 			continue
 		}
 		encStart := 0
-		if prefixLen == stunHeaderSize {
+		switch curMode {
+		case obfsModeSTUNInt:
 			if !isValidSTUNHeader(buf, n) {
 				o.droppedProbes.Add(1)
 				continue
 			}
 			encStart = stunHeaderSize
+		case obfsModeDTLSInt:
+			if !isValidDTLSHeader(buf, n) {
+				o.droppedProbes.Add(1)
+				continue
+			}
+			encStart = dtlsHeaderSize
 		}
 		body := buf[encStart+ObfsSaltSize : n]
 		o.xorStream(body, body, buf[encStart:encStart+ObfsSaltSize])

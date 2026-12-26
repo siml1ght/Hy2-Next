@@ -91,7 +91,7 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		p.QUICObfsMode = string(ObfsModeRaw)
 	}
 	switch ObfsMode(p.QUICObfsMode) {
-	case ObfsModeRaw, ObfsModeSTUN:
+	case ObfsModeRaw, ObfsModeSTUN, ObfsModeDTLS:
 	default:
 		return nil, fmt.Errorf("hynext: unsupported obfs_mode %q in URI", p.QUICObfsMode)
 	}
@@ -167,7 +167,7 @@ func (p *ClientProfile) Validate() error {
 	}
 	if mode := strings.ToLower(strings.TrimSpace(p.QUICObfsMode)); mode != "" {
 		switch ObfsMode(mode) {
-		case ObfsModeRaw, ObfsModeSTUN:
+		case ObfsModeRaw, ObfsModeSTUN, ObfsModeDTLS:
 		default:
 			return fmt.Errorf("hynext: unsupported obfs_mode %q in URI", p.QUICObfsMode)
 		}

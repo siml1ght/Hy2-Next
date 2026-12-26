@@ -21,7 +21,8 @@ func main() {
 	enableQUIC := flag.Bool("quic", true, "Also listen on UDP/QUIC (second transport)")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Shared PSK for QUIC UDP obfs (required for multi-user -users-file when -quic-obfs=true)")
-	quicObfsMode := flag.String("quic-obfs-mode", "auto", "UDP obfs framing mode: auto (accepts raw + stun), raw, or stun")
+	quicObfsMode := flag.String("quic-obfs-mode", "auto", "UDP obfs framing mode: auto (accepts raw + stun + dtls), raw, stun, or dtls")
+	blockPrivate := flag.Bool("block-private-targets", false, "Reject TCP/UDP proxy targets resolving to loopback, private, link-local, or reserved IPs (SSRF protection)")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	usersFile := flag.String("users-file", "", "Optional JSON file mapping userID -> PSK for multi-user auth")
@@ -61,6 +62,9 @@ func main() {
 	}
 	if psk == "" && users == nil {
 		log.Fatal("hynext-server: PSK or -users-file is required (-psk, HYNEXT_PSK, or -users-file)")
+	}
+	if psk != "" && len(psk) < 16 {
+		log.Printf("hynext-server: WARNING: PSK is shorter than 16 bytes (%d B); use at least 32 random bytes", len(psk))
 	}
 	if psk != "" && users != nil {
 		if err := users.Set("default", []byte(psk)); err != nil {
@@ -107,8 +111,9 @@ func main() {
 		HopProfiles:      hopProfiles,
 		HopDuration:      *hopDuration,
 		HopBytes:         *hopBytes,
-		BurstSmear:       *burstSmear,
-		DecoyHandler:     decoyFn,
+		BurstSmear:          *burstSmear,
+		BlockPrivateTargets: *blockPrivate,
+		DecoyHandler:        decoyFn,
 		HandshakeTimeout: *hsTimeout,
 		IOTimeout:        *ioTimeout,
 		DialTimeout:      *dialTimeout,

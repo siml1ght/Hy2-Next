@@ -101,7 +101,7 @@ func ClientTLSConfig(serverName string, insecure bool) *tls.Config {
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure,
 		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{"http/1.1"},
+		NextProtos:         []string{"h2", "http/1.1"},
 		ClientSessionCache: defaultTLSClientSessionCache,
 	}
 }

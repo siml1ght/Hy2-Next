@@ -253,17 +253,17 @@ func TestUDPAssocReviewFixesRegression(t *testing.T) {
 	// HIGH #3: Fast-path IP resolution and canceled context aborting domain lookup.
 	t.Run("UDPResolverFastPathAndCancel", func(t *testing.T) {
 		var r udpResolver
-		addr, err := r.resolve(context.Background(), "127.0.0.1:5353")
+		addr, err := r.resolve(context.Background(), "127.0.0.1:5353", false)
 		if err != nil || !addr.IP.Equal(net.ParseIP("127.0.0.1")) || addr.Port != 5353 {
 			t.Fatalf("fast IPv4 resolve failed: %v %v", addr, err)
 		}
-		addr6, err := r.resolve(context.Background(), "[::1]:5353")
+		addr6, err := r.resolve(context.Background(), "[::1]:5353", false)
 		if err != nil || !addr6.IP.Equal(net.IPv6loopback) || addr6.Port != 5353 {
 			t.Fatalf("fast IPv6 resolve failed: %v %v", addr6, err)
 		}
 		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := r.resolve(canceledCtx, "nonexistent.invalid:53"); err == nil {
+		if _, err := r.resolve(canceledCtx, "nonexistent.invalid:53", false); err == nil {
 			t.Fatal("expected error for canceled context domain lookup")
 		}
 	})

@@ -381,8 +381,12 @@ func (c *AEADFrameConn) forceRekeyLocked() error {
 	nextKey, nextBase := deriveNextEpoch(c.sendKey, nextEpoch)
 	nextAEAD, err := newAES256GCM(nextKey)
 	if err != nil {
+		clear(nextKey[:])
+		clear(nextBase[:])
 		return err
 	}
+	clear(c.sendKey[:])
+	clear(c.sendNonceBase[:])
 	c.sendAEAD = nextAEAD
 	c.sendKey = nextKey
 	c.sendNonceBase = nextBase
@@ -423,6 +427,10 @@ func (c *AEADFrameConn) ApplyTLSBinding(binding []byte) error {
 	if err != nil {
 		return err
 	}
+	clear(c.sendKey[:])
+	clear(c.sendNonceBase[:])
+	clear(c.recvKey[:])
+	clear(c.recvNonceBase[:])
 	c.sendAEAD, c.sendKey, c.sendNonceBase, c.sendSeq = sendAEAD, bound.C2SKey, bound.C2SNonceBase, 0
 	c.recvAEAD, c.recvKey, c.recvNonceBase, c.recvSeq = recvAEAD, bound.S2CKey, bound.S2CNonceBase, 0
 	c.epochBytes = 0
@@ -464,8 +472,12 @@ func (c *AEADFrameConn) rotateRecvKeyLocked(nextEpoch uint32) error {
 	nextKey, nextBase := deriveNextEpoch(c.recvKey, nextEpoch)
 	nextAEAD, err := newAES256GCM(nextKey)
 	if err != nil {
+		clear(nextKey[:])
+		clear(nextBase[:])
 		return err
 	}
+	clear(c.recvKey[:])
+	clear(c.recvNonceBase[:])
 	c.recvAEAD = nextAEAD
 	c.recvKey = nextKey
 	c.recvNonceBase = nextBase

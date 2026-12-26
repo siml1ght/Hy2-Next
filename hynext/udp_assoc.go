@@ -40,8 +40,11 @@ type udpResolver struct {
 	cache map[string]udpDNSEntry
 }
 
-func (r *udpResolver) resolve(ctx context.Context, target string) (*net.UDPAddr, error) {
+func (r *udpResolver) resolve(ctx context.Context, target string, blockPrivate bool) (*net.UDPAddr, error) {
 	if ap, err := netip.ParseAddrPort(target); err == nil {
+		if blockPrivate && isPrivateOrSpecialIP(ap.Addr()) {
+			return nil, ErrPrivateTarget
+		}
 		return net.UDPAddrFromAddrPort(ap), nil
 	}
 	host, portStr, err := net.SplitHostPort(target)
@@ -53,12 +56,24 @@ func (r *udpResolver) resolve(ctx context.Context, target string) (*net.UDPAddr,
 		return nil, ErrInvalidTarget
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		if blockPrivate {
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok || isPrivateOrSpecialIP(addr) {
+				return nil, ErrPrivateTarget
+			}
+		}
 		return &net.UDPAddr{IP: ip, Port: port}, nil
 	}
 
 	now := time.Now()
 	if r.cache != nil {
 		if entry, ok := r.cache[host]; ok && now.Before(entry.expiresAt) {
+			if blockPrivate {
+				addr, ok := netip.AddrFromSlice(entry.ip)
+				if !ok || isPrivateOrSpecialIP(addr) {
+					return nil, ErrPrivateTarget
+				}
+			}
 			return &net.UDPAddr{IP: entry.ip, Port: port}, nil
 		}
 	}
@@ -73,6 +88,14 @@ func (r *udpResolver) resolve(ctx context.Context, target string) (*net.UDPAddr,
 		return nil, err
 	}
 	chosen := ips[0].IP
+	if blockPrivate {
+		for _, candidate := range ips {
+			addr, ok := netip.AddrFromSlice(candidate.IP)
+			if !ok || isPrivateOrSpecialIP(addr) {
+				return nil, ErrPrivateTarget
+			}
+		}
+	}
 	for _, candidate := range ips {
 		if ip4 := candidate.IP.To4(); ip4 != nil {
 			chosen = ip4
@@ -330,10 +353,16 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 			return
 		}
 		resolverMu.Lock()
-		raddr, err := resolver.resolve(assocCtx, target)
+		raddr, err := resolver.resolve(assocCtx, target, s.cfg.BlockPrivateTargets)
 		resolverMu.Unlock()
 		if err != nil {
 			return
+		}
+		if s.cfg.BlockPrivateTargets {
+			addr, ok := netip.AddrFromSlice(raddr.IP)
+			if !ok || isPrivateOrSpecialIP(addr) {
+				return
+			}
 		}
 		_ = pc.SetWriteDeadline(time.Now().Add(ioTimeout))
 		if _, err := pc.WriteTo(data, raddr); err == nil {
