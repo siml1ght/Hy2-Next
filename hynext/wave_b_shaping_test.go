@@ -1,6 +1,7 @@
 package hynext
 
 import (
+	"net"
 	"testing"
 	"time"
 )
@@ -118,5 +119,42 @@ func TestQoSQueue_CloseUnblocks(t *testing.T) {
 	}
 	if q.Enqueue(1, 64) {
 		t.Fatal("expected Enqueue to fail after Close")
+	}
+}
+
+func TestObfsPacketConn_BurstShapingToggle(t *testing.T) {
+	pcA, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcA.Close()
+	pcB, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcB.Close()
+
+	obfs := NewObfsPacketConn(pcA, []byte("wave-b-burst-shaping-psk"))
+	if obfs.burstShaping.Load() {
+		t.Fatal("expected burst shaping disabled by default")
+	}
+	// Use a 100ms burst window so coarse Windows timer granularity during
+	// sleep does not decay the shaper back to Idle before the loop finishes.
+	obfs.shaper = NewBurstShaper(BurstShaperConfig{
+		BurstThreshold: 4,
+		Window:         100 * time.Millisecond,
+		BaseGap:        200 * time.Microsecond,
+		MaxGap:         1 * time.Millisecond,
+	})
+	obfs.EnableBurstShaping(true)
+
+	payload := []byte("ping-burst-test")
+	for i := 0; i < 10; i++ {
+		if _, err := obfs.WriteTo(payload, pcB.LocalAddr()); err != nil {
+			t.Fatalf("WriteTo %d: %v", i, err)
+		}
+	}
+	if obfs.shaper.State() != ShaperSurge {
+		t.Fatalf("expected ShaperSurge after 10-packet burst, got %v", obfs.shaper.State())
 	}
 }

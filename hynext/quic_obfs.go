@@ -113,6 +113,14 @@ func isValidSTUNMsgType(t uint16) bool {
 
 var defaultObfsMode atomic.Int32
 var defaultObfsStrictV3 atomic.Bool
+var defaultObfsBurstShaping atomic.Bool
+
+// SetDefaultObfsBurstShaping toggles RegulaTor-inspired micro-burst pacing on
+// newly constructed ObfsPacketConn instances. Disabled by default so low-ping
+// gaming profiles incur zero extra pacing delay.
+func SetDefaultObfsBurstShaping(enabled bool) {
+	defaultObfsBurstShaping.Store(enabled)
+}
 
 // SetDefaultObfsMode configures the default outer UDP mode used by newly
 // constructed ObfsPacketConn instances ("raw", "stun", "dtls", or "auto"). Race-free.
@@ -169,6 +177,9 @@ type ObfsPacketConn struct {
 	peerMu    sync.RWMutex
 	peerModes map[string]*peerModeEntry
 	dtlsTxSeq atomic.Uint64
+
+	burstShaping atomic.Bool
+	shaper       *BurstShaper
 
 	hopEnabled   atomic.Bool
 	hopRange     PortRange
@@ -295,6 +306,8 @@ func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
 	}
 	o.mode.Store(defaultObfsMode.Load())
 	o.strictV3.Store(defaultObfsStrictV3.Load())
+	o.burstShaping.Store(defaultObfsBurstShaping.Load())
+	o.shaper = NewBurstShaper(BurstShaperConfig{})
 	o.dtlsTxSeq.Store(uint64(cryptoRandInt(1, 1024)))
 	return o
 }
@@ -667,9 +680,22 @@ func (o *ObfsPacketConn) xorStreamV3(dst, src, iv []byte) {
 	cipher.NewCTR(o.blockV3, iv).XORKeyStream(dst, src)
 }
 
+// EnableBurstShaping toggles micro-burst smoothing on this ObfsPacketConn.
+func (o *ObfsPacketConn) EnableBurstShaping(enabled bool) {
+	if o.shaper == nil {
+		o.shaper = NewBurstShaper(BurstShaperConfig{})
+	}
+	o.burstShaping.Store(enabled)
+}
+
 // WriteTo prepends a fresh 16-byte IV, adds randomized trailing padding (0..64 B
 // within MTU), encrypts with AES-256-CTR, and appends a 16-byte HMAC tag in v3 mode.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if o.burstShaping.Load() && o.shaper != nil {
+		if d := o.shaper.NextDelay(time.Now()); d > 0 {
+			time.Sleep(d)
+		}
+	}
 	wireMode := obfsModeRawInt
 	wireProto := obfsProtoV3
 	if o.legacyV2.Load() {
