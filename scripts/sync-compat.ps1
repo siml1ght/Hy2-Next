@@ -72,13 +72,14 @@ if ([string]::IsNullOrWhiteSpace($CompatRepo)) {
 $srcHynext = Join-Path $SourceRepo 'hynext'
 $dstHynext = Join-Path $CompatRepo 'hynext'
 $preserveFiles = @('reliability_synctest_test.go', 'reliability_synctest_stub_test.go')
+$skipCompatFiles = @('v22_wave1_test.go', 'v22_wave11_test.go', 'v22_wave12_test.go')
 
 if (-not (Test-Path $srcHynext)) { throw "Source directory not found: $srcHynext" }
 if (-not (Test-Path $dstHynext)) { New-Item -ItemType Directory -Path $dstHynext -Force | Out-Null }
 
 Write-Output "=== Syncing hynext/*.go and testdata/* -> $dstHynext ==="
 
-$srcGoFiles = Get-ChildItem -Path $srcHynext -Filter '*.go' -File
+$srcGoFiles = Get-ChildItem -Path $srcHynext -Filter '*.go' -File | Where-Object { $skipCompatFiles -notcontains $_.Name }
 $srcGoNames = @($srcGoFiles | Select-Object -ExpandProperty Name)
 foreach ($f in $srcGoFiles) {
     Copy-Item -Force -Path $f.FullName -Destination (Join-Path $dstHynext $f.Name)
@@ -100,7 +101,7 @@ if (Test-Path $srcTestdata) {
 
 Write-Output "=== Applying deterministic compat transforms ==="
 
-foreach ($name in @('adaptive_cc.go', 'v09_test.go', 'reliability_test.go')) {
+foreach ($name in @('adaptive_cc.go', 'v09_test.go', 'reliability_test.go', 'v22_wave2_test.go')) {
     $p = Join-Path $dstHynext $name
     if (-not (Test-Path $p)) { continue }
     $content = [System.IO.File]::ReadAllText($p)
