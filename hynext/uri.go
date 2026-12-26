@@ -39,6 +39,11 @@ type ClientProfile struct {
 	MimicHop     bool
 	MimicHopSet  bool
 	MaxRateMbps  int
+	HTTPURL      string
+	HTTPPrefix   string
+	HTTPToken    string
+	HTTPStream   bool
+	HTTPWindow   int
 }
 
 // ParseShareURI parses and validates a "hynext://<psk>@<host:port>?...#<name>" link.
@@ -122,6 +127,10 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 	if err != nil {
 		return nil, err
 	}
+	httpStreamVal, err := getBool("http_stream", true)
+	if err != nil {
+		return nil, err
+	}
 	p := &ClientProfile{
 		Name:         u.Fragment,
 		ServerAddr:   net.JoinHostPort(host, strconv.Itoa(port)),
@@ -143,6 +152,11 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		MimicHop:     mimicHopVal,
 		MimicHopSet:  q.Has("mimic_hop"),
 		MaxRateMbps:  180,
+		HTTPURL:      strings.TrimSpace(q.Get("http_url")),
+		HTTPPrefix:   strings.TrimSpace(q.Get("http_prefix")),
+		HTTPToken:    q.Get("http_token"),
+		HTTPStream:   httpStreamVal,
+		HTTPWindow:   4,
 	}
 	if p.QUICObfsMode == "" {
 		p.QUICObfsMode = string(ObfsModeRaw)
@@ -174,9 +188,25 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		p.Transport = "auto"
 	}
 	switch p.Transport {
-	case "auto", "quic", "tcp":
+	case "auto", "quic", "tcp", "http":
 	default:
 		return nil, fmt.Errorf("hynext: unsupported transport %q in URI", p.Transport)
+	}
+	if rawWin := strings.TrimSpace(q.Get("http_window")); rawWin != "" {
+		w, err := strconv.Atoi(rawWin)
+		if err != nil || w < 0 || w > httpAssetMaxUploadWindow {
+			return nil, fmt.Errorf("hynext: URI http_window %q out of range [0, %d]", rawWin, httpAssetMaxUploadWindow)
+		}
+		p.HTTPWindow = w
+	}
+	if p.Transport == "http" && p.HTTPURL == "" {
+		return nil, errors.New("hynext: transport=http requires http_url in URI")
+	}
+	if p.HTTPURL != "" {
+		hu, err := url.Parse(p.HTTPURL)
+		if err != nil || (hu.Scheme != "http" && hu.Scheme != "https") || hu.Host == "" {
+			return nil, fmt.Errorf("hynext: invalid http_url %q in URI", p.HTTPURL)
+		}
 	}
 	if rawPool := strings.TrimSpace(q.Get("pool")); rawPool != "" {
 		n, err := strconv.Atoi(rawPool)
@@ -238,9 +268,21 @@ func (p *ClientProfile) Validate() error {
 	}
 	if tr := strings.ToLower(strings.TrimSpace(p.Transport)); tr != "" {
 		switch tr {
-		case "auto", "quic", "tcp":
+		case "auto", "quic", "tcp", "http":
 		default:
 			return fmt.Errorf("hynext: unsupported transport %q in URI", p.Transport)
+		}
+		if tr == "http" && strings.TrimSpace(p.HTTPURL) == "" {
+			return errors.New("hynext: transport=http requires HTTPURL")
+		}
+	}
+	if p.HTTPWindow < 0 || p.HTTPWindow > httpAssetMaxUploadWindow {
+		return fmt.Errorf("hynext: URI http_window %d out of range [0, %d]", p.HTTPWindow, httpAssetMaxUploadWindow)
+	}
+	if rawHTTPURL := strings.TrimSpace(p.HTTPURL); rawHTTPURL != "" {
+		hu, err := url.Parse(rawHTTPURL)
+		if err != nil || (hu.Scheme != "http" && hu.Scheme != "https") || hu.Host == "" {
+			return fmt.Errorf("hynext: invalid http_url %q in URI", p.HTTPURL)
 		}
 	}
 	if p.PoolSize != 0 && (p.PoolSize < 1 || p.PoolSize > 8) {
@@ -316,6 +358,23 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 		q.Set("mimic_hop", "0")
 	} else if p.MimicHopSet {
 		q.Set("mimic_hop", "1")
+	}
+	if p.HTTPURL != "" {
+		q.Set("http_url", strings.TrimSpace(p.HTTPURL))
+	}
+	if p.HTTPPrefix != "" && p.HTTPPrefix != defaultHTTPAssetPrefix {
+		q.Set("http_prefix", strings.TrimSpace(p.HTTPPrefix))
+	}
+	if p.HTTPToken != "" {
+		q.Set("http_token", p.HTTPToken)
+	}
+	if tr == "http" || p.HTTPURL != "" {
+		if !p.HTTPStream {
+			q.Set("http_stream", "0")
+		}
+		if p.HTTPWindow != 4 {
+			q.Set("http_window", strconv.Itoa(p.HTTPWindow))
+		}
 	}
 	if p.MaxRateMbps > 0 && p.MaxRateMbps != 180 {
 		q.Set("max_rate", strconv.Itoa(p.MaxRateMbps))

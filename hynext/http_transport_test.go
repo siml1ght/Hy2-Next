@@ -343,6 +343,44 @@ func TestHTTPAssetInFlightReadDeadlineInterrupt(t *testing.T) {
 	}
 }
 
+func TestHTTPAssetURIRoundTrip(t *testing.T) {
+	orig := &ClientProfile{
+		Name:       "cdn-http",
+		ServerAddr: "example.com:443",
+		PSK:        "test-psk-0123456789",
+		Transport:  "http",
+		HTTPURL:    "https://assets.example.com",
+		HTTPPrefix: "/static/v2-",
+		HTTPToken:  "tok123",
+		HTTPStream: false,
+		HTTPWindow: 8,
+		QUICObfs:   true,
+		BurstSmear: true,
+		SendHello:  true,
+		Mux:        true,
+		TLSDesync:  true,
+	}
+	uri, err := orig.FormatShareURI()
+	if err != nil {
+		t.Fatalf("FormatShareURI: %v", err)
+	}
+	parsed, err := ParseShareURI(uri)
+	if err != nil {
+		t.Fatalf("ParseShareURI: %v", err)
+	}
+	if parsed.Transport != "http" || parsed.HTTPURL != orig.HTTPURL ||
+		parsed.HTTPPrefix != orig.HTTPPrefix || parsed.HTTPToken != orig.HTTPToken ||
+		parsed.HTTPStream != false || parsed.HTTPWindow != 8 {
+		t.Fatalf("URI round-trip mismatch: %+v", parsed)
+	}
+	if _, err := ParseShareURI("hynext://psk@example.com:443?transport=http"); err == nil {
+		t.Fatal("expected error for transport=http without http_url")
+	}
+	if _, err := ParseShareURI("hynext://psk@example.com:443?transport=http&http_url=https://a.example&http_window=99"); err == nil {
+		t.Fatal("expected error for http_window out of range")
+	}
+}
+
 func TestHTTPAssetPollBodyAfterHeaders(t *testing.T) {
 	for _, proto := range []int{1, 2} {
 		t.Run(fmt.Sprintf("HTTP%d", proto), func(t *testing.T) {

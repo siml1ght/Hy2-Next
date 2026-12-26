@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -42,6 +44,10 @@ func main() {
 	ioTimeout := flag.Duration("io-timeout", 10*time.Minute, "Read/write IO timeout")
 	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "Upstream dial timeout")
 	statsInterval := flag.Duration("stats-interval", 60*time.Second, "Periodic server stats log interval (0 disables)")
+	httpListen := flag.String("http-listen", "", "Optional internal HTTP address for HTTP asset transport behind Caddy/reverse proxy (e.g. 127.0.0.1:18443)")
+	httpPrefix := flag.String("http-prefix", "/assets/chunk-", "URL path prefix for HTTP asset transport")
+	httpTokenFlag := flag.String("http-token", "", "Shared auth cookie token for HTTP asset transport (or HYNEXT_HTTP_TOKEN env var; required with -http-listen)")
+	httpTrustedProxies := flag.String("http-trusted-proxies", "127.0.0.1/32,::1/128", "Comma-separated trusted proxy CIDRs for X-Forwarded-For")
 	flag.Parse()
 
 	normalizedObfsMode := strings.ToLower(strings.TrimSpace(*quicObfsMode))
@@ -206,12 +212,54 @@ func main() {
 		}()
 	}
 
+	var httpSrv *http.Server
+	var stopHTTPSweeper func()
+	if *httpListen != "" {
+		httpTok := *httpTokenFlag
+		if httpTok == "" {
+			httpTok = os.Getenv("HYNEXT_HTTP_TOKEN")
+		}
+		if httpTok == "" {
+			_ = ln.Close()
+			if qLn != nil {
+				_ = qLn.Close()
+			}
+			log.Fatal("hynext-server: -http-token (or HYNEXT_HTTP_TOKEN) is required with -http-listen")
+		}
+		assetSrv := hynext.NewHTTPAssetConnServer(*httpPrefix, srv.HandleConn)
+		assetSrv.SetAuthToken(httpTok)
+		if tp := strings.TrimSpace(*httpTrustedProxies); tp != "" {
+			parts := strings.Split(tp, ",")
+			if err := assetSrv.SetTrustedProxies(parts); err != nil {
+				_ = ln.Close()
+				if qLn != nil {
+					_ = qLn.Close()
+				}
+				log.Fatalf("hynext-server: %v", err)
+			}
+		}
+		stopHTTPSweeper = assetSrv.StartSweeper(30 * time.Second)
+		httpSrv = &http.Server{
+			Addr:              *httpListen,
+			Handler:           assetSrv,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
 		close(stopStats)
 		log.Println("hynext-server: shutting down")
+		if stopHTTPSweeper != nil {
+			stopHTTPSweeper()
+		}
+		if httpSrv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = httpSrv.Shutdown(ctx)
+			cancel()
+		}
 		_ = ln.Close()
 		if qLn != nil {
 			_ = qLn.Close()
@@ -222,10 +270,19 @@ func main() {
 	if users != nil {
 		userCount = users.Count()
 	}
-	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, strict_v3=%v, profile=%s, mode=%s, hop=%d, smear=%v, block_private=%v, users=%d, decoy=%q)",
-		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, normalizedObfsMode, *quicObfsStrictV3, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, *blockPrivate, userCount, *decoyUpstream)
+	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, strict_v3=%v, profile=%s, mode=%s, hop=%d, smear=%v, block_private=%v, users=%d, decoy=%q, http=%q)",
+		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, normalizedObfsMode, *quicObfsStrictV3, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, *blockPrivate, userCount, *decoyUpstream, *httpListen)
 
 	var wg sync.WaitGroup
+	if httpSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("hynext-server: HTTP asset serve error: %v", err)
+			}
+		}()
+	}
 	if qLn != nil {
 		wg.Add(1)
 		go func() {

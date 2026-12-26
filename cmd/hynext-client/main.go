@@ -19,7 +19,12 @@ func main() {
 	listenAddr := flag.String("listen", "127.0.0.1:1088", "Local SOCKS5 TCP address to listen on")
 	uriFlag := flag.String("uri", "", "Optional hynext:// share URI (overrides matching CLI flags)")
 	serverAddr := flag.String("server", "", "Remote hynext-server address (host:port)")
-	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, or tcp")
+	transport := flag.String("transport", "auto", "Transport mode: auto (QUIC -> TCP failover), quic, tcp, or http")
+	httpURL := flag.String("http-url", "", "Base URL for HTTP asset transport (e.g. https://assets.example.com)")
+	httpPrefix := flag.String("http-prefix", "/assets/chunk-", "URL path prefix for HTTP asset transport")
+	httpTokenFlag := flag.String("http-token", "", "Shared auth cookie token for HTTP asset transport (or HYNEXT_HTTP_TOKEN env var)")
+	httpStream := flag.Bool("http-stream", true, "Use persistent framed GET ?m=1 streaming for HTTP asset transport")
+	httpWindow := flag.Int("http-window", 4, "Sliding upload window for HTTP asset transport (0..16)")
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Optional shared PSK for QUIC UDP obfs (defaults to PSK)")
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw, stun, or dtls (must match server)")
@@ -73,6 +78,17 @@ func main() {
 		*useMux = prof.Mux
 		*tlsDesync = prof.TLSDesync
 		*mimicHop = resolveClientMimicHop(*mimicHop, prof)
+		if prof.HTTPURL != "" {
+			*httpURL = prof.HTTPURL
+		}
+		if prof.HTTPPrefix != "" {
+			*httpPrefix = prof.HTTPPrefix
+		}
+		if prof.HTTPToken != "" {
+			*httpTokenFlag = prof.HTTPToken
+		}
+		*httpStream = prof.HTTPStream
+		*httpWindow = prof.HTTPWindow
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(*quicObfsMode))
@@ -91,7 +107,7 @@ func main() {
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
 	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 
-	if *serverAddr == "" {
+	if *serverAddr == "" && strings.ToLower(strings.TrimSpace(*transport)) != "http" {
 		log.Fatal("hynext-client: -server host:port is required")
 	}
 	psk := *pskFlag
@@ -186,6 +202,30 @@ func main() {
 			c, err := tcpDial(ctx, addr, *hsTimeout)
 			if err == nil {
 				log.Printf("hynext-client: connected via tcp (fp=%s)", *tlsFP)
+			}
+			return c, err
+		}
+	case "http":
+		if strings.TrimSpace(*httpURL) == "" {
+			log.Fatal("hynext-client: -http-url is required when -transport=http")
+		}
+		httpTok := *httpTokenFlag
+		if httpTok == "" {
+			httpTok = os.Getenv("HYNEXT_HTTP_TOKEN")
+		}
+		if *serverAddr == "" {
+			*serverAddr = "http-asset:443"
+		}
+		dialRemoteCtx = func(ctx context.Context, _ string) (net.Conn, error) {
+			c, err := hynext.DialHTTPAsset(ctx, hynext.HTTPAssetConfig{
+				BaseURL:        *httpURL,
+				Prefix:         *httpPrefix,
+				AuthToken:      httpTok,
+				StreamDownlink: *httpStream,
+				UploadWindow:   *httpWindow,
+			})
+			if err == nil {
+				log.Printf("hynext-client: connected via http asset (%s, stream=%v, win=%d)", *httpURL, *httpStream, *httpWindow)
 			}
 			return c, err
 		}
