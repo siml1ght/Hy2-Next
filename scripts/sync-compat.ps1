@@ -112,7 +112,7 @@ foreach ($name in @('adaptive_cc.go', 'v09_test.go', 'reliability_test.go', 'v22
     Write-Utf8NoBom $p $content
 }
 
-foreach ($name in @('crypto_v13.go', 'utls_dial.go')) {
+foreach ($name in @('crypto_v13.go', 'utls_dial.go', 'v24_test.go')) {
     $p = Join-Path $dstHynext $name
     if (-not (Test-Path $p)) { continue }
     $content = [System.IO.File]::ReadAllText($p)

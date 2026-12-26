@@ -222,7 +222,7 @@ type dgRecvState struct {
 // AES-256-GCM keys (no ChaCha20) with an explicit 8-byte sequence header so
 // out-of-order or lost datagrams never desynchronize decryption.
 // Open enforces a 64-packet sliding anti-replay window after AEAD verification
-// and retains a 1-epoch grace window on receive during key rotation.
+// and retains both previous-epoch (grace) and pre-derived next-epoch receive states.
 type DatagramAEAD struct {
 	isServer bool
 
@@ -234,10 +234,11 @@ type DatagramAEAD struct {
 
 	curRecv  *dgRecvState
 	prevRecv *dgRecvState
+	nextRecv *dgRecvState
 }
 
 // NewDatagramAEAD derives independent directional AES-256-GCM datagram keys
-// from session keys.
+// from session keys and pre-derives epoch 1 for zero-loss early-packet receive.
 func NewDatagramAEAD(keys *SessionKeys, isServer bool) (*DatagramAEAD, error) {
 	if keys == nil {
 		return nil, errors.New("hynext: nil session keys for datagram AEAD")
@@ -249,19 +250,35 @@ func NewDatagramAEAD(keys *SessionKeys, isServer bool) (*DatagramAEAD, error) {
 
 	sendKey, recvKey := c2sKey, s2cKey
 	sendBase, recvBase := c2sBase, s2cBase
+	streamRecvKey := keys.S2CKey
 	if isServer {
 		sendKey, recvKey = s2cKey, c2sKey
 		sendBase, recvBase = s2cBase, c2sBase
+		streamRecvKey = keys.C2SKey
 	}
+	clear(c2sKey[:])
+	clear(s2cKey[:])
+	clear(c2sBase[:])
+	clear(s2cBase[:])
+
 	sendAEAD, err := newAES256GCM(sendKey)
+	clear(sendKey[:])
 	if err != nil {
+		clear(recvKey[:])
+		clear(sendBase[:])
+		clear(recvBase[:])
+		clear(streamRecvKey[:])
 		return nil, err
 	}
 	recvAEAD, err := newAES256GCM(recvKey)
+	clear(recvKey[:])
 	if err != nil {
+		clear(sendBase[:])
+		clear(recvBase[:])
+		clear(streamRecvKey[:])
 		return nil, err
 	}
-	return &DatagramAEAD{
+	dg := &DatagramAEAD{
 		isServer: isServer,
 		sendAEAD: sendAEAD,
 		sendBase: sendBase,
@@ -270,7 +287,30 @@ func NewDatagramAEAD(keys *SessionKeys, isServer bool) (*DatagramAEAD, error) {
 			base:  recvBase,
 			epoch: 0,
 		},
-	}, nil
+	}
+	clear(sendBase[:])
+	clear(recvBase[:])
+
+	kLabel, nLabel := dg.recvLabels()
+	nextStreamKey, nextStreamBase := deriveNextEpoch(streamRecvKey, 1)
+	clear(streamRecvKey[:])
+	nextDGKey := deriveDatagramKey(nextStreamKey, kLabel)
+	nextDGBase := deriveDatagramNonce(nextStreamBase, nLabel)
+	clear(nextStreamKey[:])
+	clear(nextStreamBase[:])
+	nextAEAD, err := newAES256GCM(nextDGKey)
+	clear(nextDGKey[:])
+	if err != nil {
+		clear(nextDGBase[:])
+		return nil, err
+	}
+	dg.nextRecv = &dgRecvState{
+		aead:  nextAEAD,
+		base:  nextDGBase,
+		epoch: 1,
+	}
+	clear(nextDGBase[:])
+	return dg, nil
 }
 
 func (d *DatagramAEAD) sendLabels() (string, string) {
@@ -293,42 +333,77 @@ func (d *DatagramAEAD) RotateSend(streamSendKey [AES256KeySize]byte, streamSendB
 	nextKey := deriveDatagramKey(streamSendKey, kLabel)
 	nextBase := deriveDatagramNonce(streamSendBase, nLabel)
 	nextAEAD, err := newAES256GCM(nextKey)
+	clear(nextKey[:])
 	if err != nil {
+		clear(nextBase[:])
 		return err
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if epoch <= d.sendEpoch {
-		return nil
+	if epoch > d.sendEpoch {
+		d.sendAEAD = nextAEAD
+		d.sendBase = nextBase
+		d.sendEpoch = epoch
+		d.sendSeq.Store(0)
 	}
-	d.sendAEAD = nextAEAD
-	d.sendBase = nextBase
-	d.sendEpoch = epoch
-	d.sendSeq.Store(0)
+	d.mu.Unlock()
+	clear(nextBase[:])
 	return nil
 }
 
 // RotateRecv derives and installs a new incoming datagram key for epoch,
-// preserving the previous epoch for a 1-epoch grace window on late packets.
+// preserving the previous epoch for late packets and promoting the pre-derived
+// nextRecv state (keeping its replay window) when rotating sequentially.
 func (d *DatagramAEAD) RotateRecv(streamRecvKey [AES256KeySize]byte, streamRecvBase [GCMNonceSize]byte, epoch uint32) error {
 	kLabel, nLabel := d.recvLabels()
-	nextKey := deriveDatagramKey(streamRecvKey, kLabel)
-	nextBase := deriveDatagramNonce(streamRecvBase, nLabel)
-	nextAEAD, err := newAES256GCM(nextKey)
+	targetKey := deriveDatagramKey(streamRecvKey, kLabel)
+	targetBase := deriveDatagramNonce(streamRecvBase, nLabel)
+	targetAEAD, err := newAES256GCM(targetKey)
+	clear(targetKey[:])
 	if err != nil {
+		clear(targetBase[:])
 		return err
 	}
+
+	futureStreamKey, futureStreamBase := deriveNextEpoch(streamRecvKey, epoch+1)
+	futureDGKey := deriveDatagramKey(futureStreamKey, kLabel)
+	futureDGBase := deriveDatagramNonce(futureStreamBase, nLabel)
+	clear(futureStreamKey[:])
+	clear(futureStreamBase[:])
+	futureAEAD, err := newAES256GCM(futureDGKey)
+	clear(futureDGKey[:])
+	if err != nil {
+		clear(targetBase[:])
+		clear(futureDGBase[:])
+		return err
+	}
+	futureRecv := &dgRecvState{
+		aead:  futureAEAD,
+		base:  futureDGBase,
+		epoch: epoch + 1,
+	}
+	clear(futureDGBase[:])
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.curRecv != nil && epoch <= d.curRecv.epoch {
+		d.mu.Unlock()
+		clear(targetBase[:])
 		return nil
 	}
-	d.prevRecv = d.curRecv
-	d.curRecv = &dgRecvState{
-		aead:  nextAEAD,
-		base:  nextBase,
-		epoch: epoch,
+	var nextCur *dgRecvState
+	if d.nextRecv != nil && d.nextRecv.epoch == epoch && d.nextRecv.base == targetBase {
+		nextCur = d.nextRecv
+	} else {
+		nextCur = &dgRecvState{
+			aead:  targetAEAD,
+			base:  targetBase,
+			epoch: epoch,
+		}
 	}
+	d.prevRecv = d.curRecv
+	d.curRecv = nextCur
+	d.nextRecv = futureRecv
+	d.mu.Unlock()
+	clear(targetBase[:])
 	return nil
 }
 
@@ -345,31 +420,43 @@ func (d *DatagramAEAD) Seal(plaintext []byte) []byte {
 
 // Open decrypts and authenticates a datagram produced by Seal.
 // Safe for out-of-order and lossy delivery; rejects replayed or too-old seqs.
-// Falls back to the previous epoch (1-epoch grace window) for late in-flight
-// datagrams across a key rotation boundary.
+// Falls back to prevRecv (late epoch N-1) and nextRecv (early epoch N+1) across
+// key rotation boundaries for zero-loss rekey.
 func (d *DatagramAEAD) Open(packet []byte) ([]byte, error) {
 	if len(packet) < datagramSeqSize+GCMTagSize {
 		return nil, ErrDatagramTooShort
 	}
 	d.mu.RLock()
-	cur, prev := d.curRecv, d.prevRecv
+	cur, prev, next := d.curRecv, d.prevRecv, d.nextRecv
 	d.mu.RUnlock()
 
 	plain, err := openWithState(cur, packet)
 	if err == nil {
 		return plain, nil
 	}
-	if prev != nil && (errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrReplayDetected)) {
+	replaySeen := errors.Is(err, ErrReplayDetected)
+	if prev != nil {
 		plainPrev, prevErr := openWithState(prev, packet)
 		if prevErr == nil {
 			return plainPrev, nil
 		}
 		if errors.Is(prevErr, ErrReplayDetected) {
-			return nil, ErrReplayDetected
+			replaySeen = true
 		}
-		return nil, ErrAuthFailed
 	}
-	return nil, err
+	if next != nil {
+		plainNext, nextErr := openWithState(next, packet)
+		if nextErr == nil {
+			return plainNext, nil
+		}
+		if errors.Is(nextErr, ErrReplayDetected) {
+			replaySeen = true
+		}
+	}
+	if replaySeen {
+		return nil, ErrReplayDetected
+	}
+	return nil, ErrAuthFailed
 }
 
 func openWithState(st *dgRecvState, packet []byte) ([]byte, error) {

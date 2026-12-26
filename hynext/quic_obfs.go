@@ -3,10 +3,12 @@ package hynext
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"sync"
@@ -15,8 +17,12 @@ import (
 )
 
 const (
-	// ObfsSaltSize is the per-packet 16-byte random IV prepended by ObfsPacketConn v2.
+	// ObfsSaltSize is the per-packet 16-byte random IV prepended by ObfsPacketConn v2/v3.
 	ObfsSaltSize = aes.BlockSize // 16 bytes for AES-256-CTR IV
+
+	obfsV3TagSize       = 16
+	obfsProtoV2   uint8 = 2
+	obfsProtoV3   uint8 = 3
 
 	obfsPadLenSize      = 1
 	obfsMaxRandomPad    = 64
@@ -98,9 +104,10 @@ func isValidSTUNMsgType(t uint16) bool {
 }
 
 var defaultObfsMode atomic.Int32
+var defaultObfsStrictV3 atomic.Bool
 
 // SetDefaultObfsMode configures the default outer UDP mode used by newly
-// constructed ObfsPacketConn instances ("raw", "stun", or "auto"). Race-free.
+// constructed ObfsPacketConn instances ("raw", "stun", "dtls", or "auto"). Race-free.
 func SetDefaultObfsMode(mode ObfsMode) error {
 	v, err := obfsModeToInt(mode)
 	if err != nil {
@@ -110,9 +117,16 @@ func SetDefaultObfsMode(mode ObfsMode) error {
 	return nil
 }
 
+// SetDefaultObfsStrictV3 configures whether newly constructed ObfsPacketConn
+// servers in auto mode reject unauthenticated legacy v2 UDP obfs packets.
+func SetDefaultObfsStrictV3(strict bool) {
+	defaultObfsStrictV3.Store(strict)
+}
+
 type peerModeEntry struct {
 	mode     int32
-	seenNano int64
+	proto    uint8
+	seenNano atomic.Int64
 	txSeq    *atomic.Uint64
 }
 
@@ -128,16 +142,24 @@ var obfsBufPool = sync.Pool{
 // (0..64 B) per datagram so neither QUIC Initial headers nor fixed 1208B lengths
 // are exposed on the wire.
 //
-// Wire format: [iv(16)] || AES-256-CTR(key, iv, [padLen(1)][payload][randomPad(padLen)]).
+// v3 wire format (default):
+// [outerHdr][iv(16)] || AES-256-CTR(encKeyV3, iv, [padLen(1)][payload][pad]) || HMAC16(macKeyV3, ...).
+// v2 legacy format (fallback in server auto mode unless strictV3 is enabled):
+// [outerHdr][iv(16)] || AES-256-CTR(encKeyV2, iv, [padLen(1)][payload][pad]).
 type ObfsPacketConn struct {
 	net.PacketConn
-	block         cipher.Block
+	block         cipher.Block // legacy v2 AES-256-CTR key
+	blockV3       cipher.Block // authenticated v3 AES-256-CTR key
+	macPool       sync.Pool    // pooled HMAC-SHA256 hashers keyed for v3
 	mode          atomic.Int32
+	strictV3      atomic.Bool
+	legacyV2      atomic.Bool
 	quicFilter    atomic.Bool
 	droppedProbes atomic.Uint64
+	dtlsReplay    dtlsReplayCache
 
 	peerMu    sync.RWMutex
-	peerModes map[string]peerModeEntry
+	peerModes map[string]*peerModeEntry
 	dtlsTxSeq atomic.Uint64
 
 	hopEnabled   atomic.Bool
@@ -221,23 +243,104 @@ func (o *ObfsPacketConn) restoreCanonicalAddr(addr net.Addr) net.Addr {
 	return addr
 }
 
-// NewObfsPacketConn constructs an ObfsPacketConn v2 keyed from psk using AES-256.
+// NewObfsPacketConn constructs an ObfsPacketConn (v3 authenticated by default,
+// with server auto-mode v2 compatibility unless strictV3 is enabled).
 func NewObfsPacketConn(inner net.PacketConn, psk []byte) *ObfsPacketConn {
-	key := sha256.Sum256(append([]byte("hynext-quic-obfs-aes256ctr-v2:"), psk...))
-	block, err := aes.NewCipher(key[:])
+	bufV2 := make([]byte, 0, len("hynext-quic-obfs-aes256ctr-v2:")+len(psk))
+	bufV2 = append(bufV2, "hynext-quic-obfs-aes256ctr-v2:"...)
+	bufV2 = append(bufV2, psk...)
+	keyV2 := sha256.Sum256(bufV2)
+	clear(bufV2)
+	blockV2, err := aes.NewCipher(keyV2[:])
+	clear(keyV2[:])
 	if err != nil {
 		panic(err)
 	}
+
+	bufV3 := make([]byte, 0, len("hynext-quic-obfs-aes256ctr-v3:")+len(psk))
+	bufV3 = append(bufV3, "hynext-quic-obfs-aes256ctr-v3:"...)
+	bufV3 = append(bufV3, psk...)
+	keyV3 := sha256.Sum256(bufV3)
+	clear(bufV3)
+	blockV3, err := aes.NewCipher(keyV3[:])
+	clear(keyV3[:])
+	if err != nil {
+		panic(err)
+	}
+
+	bufMAC := make([]byte, 0, len("hynext-quic-obfs-mac-v3:")+len(psk))
+	bufMAC = append(bufMAC, "hynext-quic-obfs-mac-v3:"...)
+	bufMAC = append(bufMAC, psk...)
+	macKeySum := sha256.Sum256(bufMAC)
+	clear(bufMAC)
+	macKey := make([]byte, len(macKeySum))
+	copy(macKey, macKeySum[:])
+	clear(macKeySum[:])
+
 	o := &ObfsPacketConn{
 		PacketConn: inner,
-		block:      block,
+		block:      blockV2,
+		blockV3:    blockV3,
+	}
+	o.macPool.New = func() any {
+		return hmac.New(sha256.New, macKey)
 	}
 	o.mode.Store(defaultObfsMode.Load())
+	o.strictV3.Store(defaultObfsStrictV3.Load())
 	o.dtlsTxSeq.Store(uint64(cryptoRandInt(1, 1024)))
 	return o
 }
 
-// SetMode selects ObfsModeRaw, ObfsModeSTUN, or ObfsModeAuto (server dual-mode).
+// SetStrictV3 configures whether server auto mode rejects unauthenticated legacy v2 packets.
+func (o *ObfsPacketConn) SetStrictV3(strict bool) {
+	o.strictV3.Store(strict)
+}
+
+// SetLegacyV2 configures fixed-mode connections to emit/expect legacy unauthenticated v2 packets.
+func (o *ObfsPacketConn) SetLegacyV2(legacy bool) {
+	o.legacyV2.Store(legacy)
+}
+
+func (o *ObfsPacketConn) computeMAC16(label string, parts ...[]byte) [16]byte {
+	h := o.macPool.Get().(hash.Hash)
+	h.Reset()
+	var lblBuf [64]byte
+	n := copy(lblBuf[:], label)
+	_, _ = h.Write(lblBuf[:n])
+	for _, part := range parts {
+		if len(part) > 0 {
+			_, _ = h.Write(part)
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	o.macPool.Put(h)
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+func (o *ObfsPacketConn) computeV3Tag(modeByte byte, outerHdr, iv, ct []byte) [16]byte {
+	h := o.macPool.Get().(hash.Hash)
+	h.Reset()
+	var prefix [15]byte
+	copy(prefix[0:14], "hynext-obfs-v3")
+	prefix[14] = modeByte
+	_, _ = h.Write(prefix[:])
+	if len(outerHdr) > 0 {
+		_, _ = h.Write(outerHdr)
+	}
+	_, _ = h.Write(iv)
+	_, _ = h.Write(ct)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	o.macPool.Put(h)
+	var out [16]byte
+	copy(out[:], sum[:16])
+	return out
+}
+
+// SetMode selects ObfsModeRaw, ObfsModeSTUN, ObfsModeDTLS, or ObfsModeAuto (server multi-mode).
 func (o *ObfsPacketConn) SetMode(mode ObfsMode) {
 	if v, err := obfsModeToInt(mode); err == nil {
 		o.mode.Store(v)
@@ -249,72 +352,132 @@ func (o *ObfsPacketConn) Mode() ObfsMode {
 	return obfsIntToMode(o.mode.Load())
 }
 
-func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, mode int32) {
+func (o *ObfsPacketConn) hasActiveNonDTLSV3Peer(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	key := addr.String()
+	now := time.Now().UnixNano()
+	o.peerMu.RLock()
+	e := o.peerModes[key]
+	o.peerMu.RUnlock()
+	if e == nil {
+		return false
+	}
+	return e.proto == obfsProtoV3 && e.mode != obfsModeDTLSInt && now-e.seenNano.Load() <= int64(obfsPeerTTL)
+}
+
+func (o *ObfsPacketConn) recordPeerMode(addr net.Addr, mode int32, proto uint8, resetSeq bool) {
 	if addr == nil {
 		return
 	}
 	key := addr.String()
 	now := time.Now().UnixNano()
 	o.peerMu.RLock()
-	if e, ok := o.peerModes[key]; ok && e.mode == mode && now-e.seenNano < int64(time.Minute) {
-		o.peerMu.RUnlock()
-		return
+	if e, ok := o.peerModes[key]; ok {
+		if e.proto == obfsProtoV3 && proto == obfsProtoV2 {
+			o.peerMu.RUnlock()
+			return
+		}
+		if e.mode == mode && e.proto == proto && !resetSeq {
+			e.seenNano.Store(now)
+			o.peerMu.RUnlock()
+			return
+		}
 	}
 	o.peerMu.RUnlock()
 
 	o.peerMu.Lock()
 	defer o.peerMu.Unlock()
 	if o.peerModes == nil {
-		o.peerModes = make(map[string]peerModeEntry, 64)
+		o.peerModes = make(map[string]*peerModeEntry, 64)
 	}
-	if _, exists := o.peerModes[key]; !exists && len(o.peerModes) >= obfsMaxTrackedPeers {
+	if prev, exists := o.peerModes[key]; exists {
+		if prev.proto == obfsProtoV3 && proto == obfsProtoV2 {
+			return
+		}
+		if prev.mode == mode && prev.proto == proto && !resetSeq {
+			prev.seenNano.Store(now)
+			return
+		}
+	} else if len(o.peerModes) >= obfsMaxTrackedPeers {
 		cutoff := now - int64(obfsPeerTTL)
 		evicted := 0
 		for k, v := range o.peerModes {
-			if v.seenNano < cutoff {
+			if v.seenNano.Load() < cutoff {
 				delete(o.peerModes, k)
 				evicted++
 			}
 		}
 		if evicted == 0 {
-			var oldestKey string
-			var oldestTime int64 = 1<<63 - 1
+			var oldestV2Key string
+			var oldestV2Time int64 = 1<<63 - 1
+			var oldestV3Key string
+			var oldestV3Time int64 = 1<<63 - 1
 			for k, v := range o.peerModes {
-				if v.seenNano < oldestTime {
-					oldestTime = v.seenNano
-					oldestKey = k
+				ts := v.seenNano.Load()
+				if v.proto == obfsProtoV2 {
+					if ts < oldestV2Time {
+						oldestV2Time = ts
+						oldestV2Key = k
+					}
+				} else if ts < oldestV3Time {
+					oldestV3Time = ts
+					oldestV3Key = k
 				}
 			}
-			if oldestKey != "" {
-				delete(o.peerModes, oldestKey)
+			if oldestV2Key != "" {
+				delete(o.peerModes, oldestV2Key)
+			} else if proto == obfsProtoV2 {
+				// Never allow unauthenticated v2 floods to evict authenticated v3 peers.
+				return
+			} else if oldestV3Key != "" {
+				delete(o.peerModes, oldestV3Key)
 			}
 		}
 	}
 	var seq *atomic.Uint64
 	if prev, ok := o.peerModes[key]; ok && prev.txSeq != nil {
 		seq = prev.txSeq
+		if resetSeq {
+			seq.Store(0)
+		}
 	} else if mode == obfsModeDTLSInt {
 		seq = new(atomic.Uint64)
-		seq.Store(uint64(cryptoRandInt(1, 1024)))
+		if resetSeq {
+			seq.Store(0)
+		} else {
+			seq.Store(uint64(cryptoRandInt(1, 1024)))
+		}
 	}
-	o.peerModes[key] = peerModeEntry{mode: mode, seenNano: now, txSeq: seq}
+	entry := &peerModeEntry{mode: mode, proto: proto, txSeq: seq}
+	entry.seenNano.Store(now)
+	o.peerModes[key] = entry
 }
 
-func (o *ObfsPacketConn) peerModeAndSeq(addr net.Addr) (int32, uint64) {
+func (o *ObfsPacketConn) peerWireState(addr net.Addr) (int32, uint8, uint64) {
 	if addr == nil {
-		return obfsModeRawInt, 0
+		return obfsModeRawInt, obfsProtoV3, 0
 	}
 	key := addr.String()
 	o.peerMu.RLock()
 	e := o.peerModes[key]
 	o.peerMu.RUnlock()
+	if e == nil {
+		return obfsModeRawInt, obfsProtoV3, 0
+	}
 	if e.mode == obfsModeDTLSInt {
 		if e.txSeq != nil {
-			return obfsModeDTLSInt, e.txSeq.Add(1)
+			return obfsModeDTLSInt, e.proto, e.txSeq.Add(1)
 		}
-		return obfsModeDTLSInt, o.dtlsTxSeq.Add(1)
+		return obfsModeDTLSInt, e.proto, o.dtlsTxSeq.Add(1)
 	}
-	return e.mode, 0
+	return e.mode, e.proto, 0
+}
+
+func (o *ObfsPacketConn) peerModeAndSeq(addr net.Addr) (int32, uint64) {
+	mode, _, seq := o.peerWireState(addr)
+	return mode, seq
 }
 
 func isValidDTLSHeader(buf []byte, totalLen int) bool {
@@ -424,23 +587,71 @@ func (o *ObfsPacketConn) SetWriteBuffer(bytes int) error {
 	return nil
 }
 
+func (o *ObfsPacketConn) tryOpenV3(modeByte byte, outerHdr, enc, scratch, dst []byte, checkQUIC bool) (int, bool) {
+	if len(enc) <= ObfsSaltSize+obfsPadLenSize+obfsV3TagSize {
+		return 0, false
+	}
+	iv := enc[:ObfsSaltSize]
+	ctEnd := len(enc) - obfsV3TagSize
+	ct := enc[ObfsSaltSize:ctEnd]
+	gotTag := enc[ctEnd:]
+	expected := o.computeV3Tag(modeByte, outerHdr, iv, ct)
+	if !hmac.Equal(gotTag, expected[:]) {
+		return 0, false
+	}
+	plain := scratch[:len(ct)]
+	o.xorStreamV3(plain, ct, iv)
+	padLen := int(plain[0])
+	if padLen > obfsMaxRandomPad || 1+padLen >= len(plain) {
+		return 0, false
+	}
+	payload := plain[1 : len(plain)-padLen]
+	if len(payload) > len(dst) {
+		payload = payload[:len(dst)]
+	}
+	if checkQUIC && !isPlausibleQUICPacket(payload) {
+		return 0, false
+	}
+	copy(dst, payload)
+	return len(payload), true
+}
+
 func (o *ObfsPacketConn) xorStream(dst, src, iv []byte) {
 	cipher.NewCTR(o.block, iv).XORKeyStream(dst, src)
 }
 
+func (o *ObfsPacketConn) xorStreamV3(dst, src, iv []byte) {
+	cipher.NewCTR(o.blockV3, iv).XORKeyStream(dst, src)
+}
+
 // WriteTo prepends a fresh 16-byte IV, adds randomized trailing padding (0..64 B
-// within MTU), and encrypts the datagram with AES-256-CTR.
+// within MTU), encrypts with AES-256-CTR, and appends a 16-byte HMAC tag in v3 mode.
 func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	wireMode := obfsModeRawInt
+	wireProto := obfsProtoV3
+	if o.legacyV2.Load() {
+		wireProto = obfsProtoV2
+	}
 	var dtlsSeq uint64
 	switch o.mode.Load() {
 	case obfsModeSTUNInt:
 		wireMode = obfsModeSTUNInt
 	case obfsModeDTLSInt:
 		wireMode = obfsModeDTLSInt
-		dtlsSeq = o.dtlsTxSeq.Add(1)
+		if o.peerModes != nil && addr != nil {
+			o.peerMu.RLock()
+			e := o.peerModes[addr.String()]
+			o.peerMu.RUnlock()
+			if e != nil && e.txSeq != nil {
+				dtlsSeq = e.txSeq.Add(1)
+			} else {
+				dtlsSeq = o.dtlsTxSeq.Add(1)
+			}
+		} else {
+			dtlsSeq = o.dtlsTxSeq.Add(1)
+		}
 	case obfsModeAutoInt:
-		wireMode, dtlsSeq = o.peerModeAndSeq(addr)
+		wireMode, wireProto, dtlsSeq = o.peerWireState(addr)
 	}
 	prefixLen := 0
 	switch wireMode {
@@ -449,16 +660,20 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	case obfsModeDTLSInt:
 		prefixLen = dtlsHeaderSize
 	}
+	tagLen := 0
+	if wireProto == obfsProtoV3 {
+		tagLen = obfsV3TagSize
+	}
 	padLen := 0
 	limit := 0
-	maxRoom := obfsMaxPacketBytes - (prefixLen + ObfsSaltSize + obfsPadLenSize + len(p))
+	maxRoom := obfsMaxPacketBytes - (prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + tagLen)
 	if maxRoom > 0 {
 		limit = min(obfsMaxRandomPad, maxRoom)
 		padLen = cryptoRandInt(0, limit)
 	}
 	if wireMode == obfsModeSTUNInt {
 		// RFC 5389 §6: Message Length MUST be a multiple of 4 bytes.
-		bodyLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+		bodyLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
 		if rem := bodyLen % 4; rem != 0 {
 			add := 4 - rem
 			if padLen+add <= limit {
@@ -470,7 +685,7 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			}
 		}
 	}
-	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
 	var out []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -481,7 +696,7 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		out = make([]byte, need)
 	}
 	encStart := 0
-	fragLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen
+	fragLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
 	switch wireMode {
 	case obfsModeSTUNInt:
 		// Valid 20-byte RFC 5389 STUN header with random type and transaction ID.
@@ -498,17 +713,24 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		writeDTLSHeader(out[0:dtlsHeaderSize], dtlsSeq, fragLen)
 		encStart = dtlsHeaderSize
 	}
-	if _, err := io.ReadFull(rand.Reader, out[encStart:encStart+ObfsSaltSize]); err != nil {
+	iv := out[encStart : encStart+ObfsSaltSize]
+	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
 		return 0, err
 	}
 	// Build plaintext in-place after the 16B IV, then encrypt in-place with AES-256-CTR.
-	body := out[encStart+ObfsSaltSize:]
+	body := out[encStart+ObfsSaltSize : need-tagLen]
 	body[0] = byte(padLen)
 	copy(body[1:1+len(p)], p)
 	if padLen > 0 {
 		clear(body[1+len(p):])
 	}
-	o.xorStream(body, body, out[encStart:encStart+ObfsSaltSize])
+	if wireProto == obfsProtoV3 {
+		o.xorStreamV3(body, body, iv)
+		tag := o.computeV3Tag(byte(wireMode), out[:encStart], iv, body)
+		copy(out[need-obfsV3TagSize:], tag[:])
+	} else {
+		o.xorStream(body, body, iv)
+	}
 	_, err := o.PacketConn.WriteTo(out, o.hopWriteAddr(addr))
 	if err != nil {
 		return 0, err
@@ -516,7 +738,8 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-// ReadFrom strips the 16-byte IV, decrypts with AES-256-CTR, strips trailing
+// ReadFrom handles DTLS 1.2 handshake preambles, authenticates/decrypts v3 packets
+// (with legacy v2 fallback in auto mode unless strictV3 is enabled), strips trailing
 // random padding, and optionally drops non-QUIC probes statelessly.
 func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	mode := o.mode.Load()
@@ -527,8 +750,8 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case obfsModeDTLSInt:
 		maxPrefix = dtlsHeaderSize
 	}
-	// Account for up to +3B alignment padding on maximal STUN packets.
-	need := maxPrefix + ObfsSaltSize + obfsPadLenSize + len(p) + obfsMaxRandomPad + 4
+	// Account for DTLS ClientHello max size (512 B) and STUN alignment padding (+4 B).
+	need := max(dtlsClientHelloMaxLen, maxPrefix+ObfsSaltSize+obfsPadLenSize+len(p)+obfsMaxRandomPad+obfsV3TagSize+4)
 	var buf []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -541,14 +764,12 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 	var scratch []byte
 	var scratchPooled *[]byte
-	if mode == obfsModeAutoInt {
-		if need <= obfsDefaultBufSize {
-			scratchPooled = obfsBufPool.Get().(*[]byte)
-			scratch = (*scratchPooled)[:need]
-			defer obfsBufPool.Put(scratchPooled)
-		} else {
-			scratch = make([]byte, need)
-		}
+	if need <= obfsDefaultBufSize {
+		scratchPooled = obfsBufPool.Get().(*[]byte)
+		scratch = (*scratchPooled)[:need]
+		defer obfsBufPool.Put(scratchPooled)
+	} else {
+		scratch = make([]byte, need)
 	}
 
 	for {
@@ -558,26 +779,72 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		curMode := o.mode.Load()
 		checkQUIC := o.quicFilter.Load()
+		isLegacyFixed := o.legacyV2.Load()
+
+		if curMode == obfsModeAutoInt || (curMode == obfsModeDTLSInt && !isLegacyFixed) {
+			if n >= dtlsHeaderSize && buf[0] == dtlsContentTypeHandshake && buf[1] == dtlsVersion12Major && buf[2] == dtlsVersion12Minor && binary.BigEndian.Uint16(buf[3:5]) == 0 {
+				if clientRand, ok := parseAndVerifyDTLSClientHello(buf[:n], o.computeMAC16); ok {
+					if o.dtlsReplay.seenOrAdd(clientRand) || o.hasActiveNonDTLSV3Peer(addr) {
+						o.droppedProbes.Add(1)
+						continue
+					}
+					o.recordPeerMode(addr, obfsModeDTLSInt, obfsProtoV3, true)
+					if flight, ferr := buildDTLSServerFlight(clientRand, o.computeMAC16); ferr == nil {
+						_, _ = o.PacketConn.WriteTo(flight, addr)
+					}
+					continue
+				}
+				// Drop tampered or malformed DTLS 1.2 epoch=0 handshake records directly
+				// so they cannot accidentally match legacy v2 CTR padding checks.
+				o.droppedProbes.Add(1)
+				continue
+			}
+			if n == dtlsClientFinishedLen && buf[0] == dtlsContentTypeChangeCipherSpec {
+				if verifyDTLSClientFinished(buf[:n], o.computeMAC16) {
+					continue
+				}
+			}
+		}
+
+		if len(scratch) < n {
+			scratch = make([]byte, n)
+		}
 
 		if curMode == obfsModeAutoInt {
-			if len(scratch) < n {
-				scratch = make([]byte, n)
-			}
+			// Authenticated v3 takes precedence over unauthenticated legacy v2.
 			if isValidDTLSHeader(buf, n) {
-				if nPayload, ok := o.tryDecrypt(buf[dtlsHeaderSize:n], scratch, p, checkQUIC); ok {
-					o.recordPeerMode(addr, obfsModeDTLSInt)
+				if nPayload, ok := o.tryOpenV3(byte(obfsModeDTLSInt), buf[:dtlsHeaderSize], buf[dtlsHeaderSize:n], scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, obfsModeDTLSInt, obfsProtoV3, false)
 					return nPayload, o.restoreCanonicalAddr(addr), nil
 				}
 			}
 			if isValidSTUNHeader(buf, n) {
-				if nPayload, ok := o.tryDecrypt(buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
-					o.recordPeerMode(addr, obfsModeSTUNInt)
+				if nPayload, ok := o.tryOpenV3(byte(obfsModeSTUNInt), buf[:stunHeaderSize], buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, obfsModeSTUNInt, obfsProtoV3, false)
 					return nPayload, o.restoreCanonicalAddr(addr), nil
 				}
 			}
-			if nPayload, ok := o.tryDecrypt(buf[:n], scratch, p, checkQUIC); ok {
-				o.recordPeerMode(addr, obfsModeRawInt)
+			if nPayload, ok := o.tryOpenV3(byte(obfsModeRawInt), nil, buf[:n], scratch, p, checkQUIC); ok {
+				o.recordPeerMode(addr, obfsModeRawInt, obfsProtoV3, false)
 				return nPayload, o.restoreCanonicalAddr(addr), nil
+			}
+			if !o.strictV3.Load() {
+				if isValidDTLSHeader(buf, n) {
+					if nPayload, ok := o.tryDecrypt(buf[dtlsHeaderSize:n], scratch, p, checkQUIC); ok {
+						o.recordPeerMode(addr, obfsModeDTLSInt, obfsProtoV2, false)
+						return nPayload, o.restoreCanonicalAddr(addr), nil
+					}
+				}
+				if isValidSTUNHeader(buf, n) {
+					if nPayload, ok := o.tryDecrypt(buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
+						o.recordPeerMode(addr, obfsModeSTUNInt, obfsProtoV2, false)
+						return nPayload, o.restoreCanonicalAddr(addr), nil
+					}
+				}
+				if nPayload, ok := o.tryDecrypt(buf[:n], scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, obfsModeRawInt, obfsProtoV2, false)
+					return nPayload, o.restoreCanonicalAddr(addr), nil
+				}
 			}
 			o.droppedProbes.Add(1)
 			continue
@@ -608,6 +875,13 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				continue
 			}
 			encStart = dtlsHeaderSize
+		}
+		if !isLegacyFixed {
+			if nPayload, ok := o.tryOpenV3(byte(curMode), buf[:encStart], buf[encStart:n], scratch, p, checkQUIC); ok {
+				return nPayload, o.restoreCanonicalAddr(addr), nil
+			}
+			o.droppedProbes.Add(1)
+			continue
 		}
 		body := buf[encStart+ObfsSaltSize : n]
 		o.xorStream(body, body, buf[encStart:encStart+ObfsSaltSize])

@@ -357,6 +357,7 @@ type QUICDialOptions struct {
 	Insecure       bool
 	ObfsPSK        []byte
 	ObfsMode       ObfsMode
+	ObfsLegacyV2   bool
 	PortRange      PortRange
 	MaxRateMbps    uint64
 	MaxIdleTimeout time.Duration
@@ -416,8 +417,17 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 			if opts.ObfsMode != "" {
 				obfsConn.SetMode(opts.ObfsMode)
 			}
+			if opts.ObfsLegacyV2 {
+				obfsConn.SetLegacyV2(true)
+			}
 			if opts.PortRange.Start >= 1 && opts.PortRange.End <= 65535 && opts.PortRange.Start < opts.PortRange.End {
 				obfsConn.SetPortHop(opts.PortRange, 15*time.Second, 40*time.Second)
+			}
+			if obfsConn.Mode() == ObfsModeDTLS && !opts.ObfsLegacyV2 {
+				if herr := obfsConn.PerformDTLSHandshake(ctx, udpAddr); herr != nil {
+					_ = basePC.Close()
+					return nil, fmt.Errorf("hynext: dtls preamble: %w", herr)
+				}
 			}
 			wirePC = obfsConn
 		}
@@ -447,8 +457,17 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 		if opts.ObfsMode != "" {
 			obfsConn.SetMode(opts.ObfsMode)
 		}
+		if opts.ObfsLegacyV2 {
+			obfsConn.SetLegacyV2(true)
+		}
 		if opts.PortRange.Start >= 1 && opts.PortRange.End <= 65535 && opts.PortRange.Start < opts.PortRange.End {
 			obfsConn.SetPortHop(opts.PortRange, 15*time.Second, 40*time.Second)
+		}
+		if obfsConn.Mode() == ObfsModeDTLS && !opts.ObfsLegacyV2 {
+			if herr := obfsConn.PerformDTLSHandshake(ctx, udpAddr); herr != nil {
+				_ = pc.Close()
+				return nil, fmt.Errorf("hynext: dtls preamble: %w", herr)
+			}
 		}
 		tr := &quic.Transport{Conn: obfsConn}
 		conn, err = tr.Dial(ctx, udpAddr, tlsCfg, qCfg)

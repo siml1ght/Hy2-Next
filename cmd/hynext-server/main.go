@@ -23,6 +23,7 @@ func main() {
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Shared PSK for QUIC UDP obfs (required for multi-user -users-file when -quic-obfs=true)")
 	quicObfsMode := flag.String("quic-obfs-mode", "auto", "UDP obfs framing mode: auto (accepts raw + stun + dtls), raw, stun, or dtls")
+	quicObfsStrictV3 := flag.Bool("quic-obfs-strict-v3", false, "Reject unauthenticated legacy v2 UDP obfs packets in auto mode (v0.24+ clients only)")
 	blockPrivate := flag.Bool("block-private-targets", false, "Reject TCP/UDP proxy targets resolving to loopback, private, link-local, or reserved IPs (SSRF protection)")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
@@ -47,6 +48,7 @@ func main() {
 	if err := hynext.SetDefaultObfsMode(hynext.ObfsMode(normalizedObfsMode)); err != nil {
 		log.Fatalf("hynext-server: %v", err)
 	}
+	hynext.SetDefaultObfsStrictV3(*quicObfsStrictV3)
 	hynext.SetDefaultMaxRateMbps(*maxRateMbps)
 	hynext.SetDefaultQUICMaxIdleTimeout(*ioTimeout)
 
@@ -217,8 +219,8 @@ func main() {
 	if users != nil {
 		userCount = users.Count()
 	}
-	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, profile=%s, mode=%s, hop=%d, smear=%v, block_private=%v, users=%d, decoy=%q)",
-		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, normalizedObfsMode, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, *blockPrivate, userCount, *decoyUpstream)
+	log.Printf("hynext-server listening TCP=%s (tls=%v) QUIC=%v (obfs=%v, obfs_mode=%s, strict_v3=%v, profile=%s, mode=%s, hop=%d, smear=%v, block_private=%v, users=%d, decoy=%q)",
+		rawLn.Addr().String(), *useTLS, *enableQUIC, *quicObfs, normalizedObfsMode, *quicObfsStrictV3, profile.Name, profile.Mode, len(hopProfiles), *burstSmear, *blockPrivate, userCount, *decoyUpstream)
 
 	var wg sync.WaitGroup
 	if qLn != nil {

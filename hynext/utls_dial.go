@@ -108,13 +108,37 @@ func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Conte
 		tlsTarget = WrapDesyncConn(rawConn, desync, delay)
 	}
 
-	uCfg := &utls.Config{
-		ServerName:         serverName,
-		InsecureSkipVerify: insecure,
-		MinVersion:         utls.VersionTLS13,
-		ClientSessionCache: defaultUTLSClientSessionCache,
+	spec, err := utls.UTLSIdToSpec(helloID)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("hynext: load uTLS spec: %w", err)
 	}
-	uConn := utls.UClient(tlsTarget, uCfg, helloID)
+	hasPSKExt := false
+	for _, ext := range spec.Extensions {
+		if _, ok := ext.(utls.PreSharedKeyExtension); ok {
+			hasPSKExt = true
+			break
+		}
+	}
+	if !hasPSKExt {
+		// RFC 8446 §4.2.11: pre_shared_key must be the final ClientHello extension.
+		// OmitEmptyPsk keeps the first handshake byte-identical when no ticket is cached.
+		spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true})
+	}
+
+	uCfg := &utls.Config{
+		ServerName:                         serverName,
+		InsecureSkipVerify:                 insecure,
+		MinVersion:                         utls.VersionTLS13,
+		ClientSessionCache:                 defaultUTLSClientSessionCache,
+		OmitEmptyPsk:                       true,
+		PreferSkipResumptionOnNilExtension: true,
+	}
+	uConn := utls.UClient(tlsTarget, uCfg, utls.HelloCustom)
+	if err := uConn.ApplyPreset(&spec); err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("hynext: apply uTLS spec: %w", err)
+	}
 	// Presets can override MinVersion while building the ClientHello.
 	if err := uConn.BuildHandshakeState(); err != nil {
 		_ = rawConn.Close()

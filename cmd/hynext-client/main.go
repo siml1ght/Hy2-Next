@@ -23,6 +23,7 @@ func main() {
 	quicObfs := flag.Bool("quic-obfs", true, "Obfuscate UDP/QUIC packets with AES-256-CTR")
 	quicObfsPSKFlag := flag.String("quic-obfs-psk", "", "Optional shared PSK for QUIC UDP obfs (defaults to PSK)")
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw, stun, or dtls (must match server)")
+	quicObfsV2 := flag.Bool("quic-obfs-v2", false, "Use legacy unauthenticated v2 UDP obfs framing for older servers")
 	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
@@ -149,11 +150,21 @@ func main() {
 	}
 	quicDial := func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 		target := addr
+		var pr hynext.PortRange
 		if hasPortRange {
 			target = portRange.PickAddr(addr)
-			return hynext.DialQUICWithPortHopContext(ctx, target, *tlsSNI, *tlsInsecure, obfsPSK, portRange, timeout)
+			pr = portRange
 		}
-		return hynext.DialQUICWithObfsContext(ctx, target, *tlsSNI, *tlsInsecure, obfsPSK, timeout)
+		return hynext.DialQUICWithOptions(ctx, hynext.QUICDialOptions{
+			Addr:         target,
+			ServerName:   *tlsSNI,
+			Insecure:     *tlsInsecure,
+			ObfsPSK:      obfsPSK,
+			ObfsMode:     hynext.ObfsMode(mode),
+			ObfsLegacyV2: *quicObfsV2,
+			PortRange:    pr,
+			Timeout:      timeout,
+		})
 	}
 
 	var dialRemoteCtx func(ctx context.Context, addr string) (net.Conn, error)
