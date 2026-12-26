@@ -584,6 +584,7 @@ func (s *HTTPAssetServer) serveStreamGET(w http.ResponseWriter, r *http.Request,
 			if err := writeStreamFrame(w, flusher, nil); err != nil {
 				return
 			}
+			sess.touch(time.Now())
 			timer.Reset(httpAssetPollTimeout)
 		}
 	}

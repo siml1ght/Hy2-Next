@@ -326,6 +326,11 @@ func (s *ProxyServer) Serve(ln net.Listener) error {
 
 // HandleConn processes a single TCP/TLS proxy client connection.
 func (s *ProxyServer) HandleConn(conn net.Conn) {
+	if !tryReserve(s.ingress) {
+		_ = conn.Close()
+		return
+	}
+	defer func() { <-s.ingress }()
 	s.handleConnWithDecoy(context.Background(), conn, s.cfg.DecoyHandler)
 }
 
