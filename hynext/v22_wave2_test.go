@@ -1,0 +1,313 @@
+package hynext
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
+)
+
+func TestWave2_AdaptiveCCDecimalMbps(t *testing.T) {
+	defer SetDefaultMaxRateMbps(0)
+
+	if got := DefaultMaxRateMbps(); got != 180 {
+		t.Fatalf("default DefaultMaxRateMbps = %d, want 180", got)
+	}
+	cc := NewAdaptiveHumanCC(0, 0)
+	if cc.maxRateBps != 22_500_000 {
+		t.Fatalf("180 Mbps maxRateBps = %d, want 22500000 decimal B/s", cc.maxRateBps)
+	}
+
+	SetDefaultMaxRateMbps(100)
+	if got := DefaultMaxRateMbps(); got != 100 {
+		t.Fatalf("DefaultMaxRateMbps = %d, want 100", got)
+	}
+	cc2 := NewAdaptiveHumanCC(0, 0)
+	if cc2.maxRateBps != 12_500_000 {
+		t.Fatalf("100 Mbps maxRateBps = %d, want 12500000 decimal B/s", cc2.maxRateBps)
+	}
+}
+
+func TestWave2_AdaptiveCCDelayStopsProbingAndBoundsCwnd(t *testing.T) {
+	cc := NewAdaptiveHumanCC(10_000_000, 22_500_000)
+	base := monotime.Now()
+
+	// Establish a clean 30ms baseline minRTT.
+	cc.mu.Lock()
+	cc.windowStart = base
+	cc.ackedBytes = 2_000_000
+	cc.recomputeRateLocked(30*time.Millisecond, base.Add(300*time.Millisecond))
+	rateAtBaseline := cc.targetRateBps
+	minRTT := cc.minRTT
+	cwndAtBaseline := cc.cwnd
+	cc.mu.Unlock()
+
+	if minRTT != 30*time.Millisecond {
+		t.Fatalf("expected minRTT=30ms, got %v", minRTT)
+	}
+
+	// Simulate rising 90ms RTT (3x baseline, queueing delay = 60ms) with 0% loss.
+	// Old CC probed +12% upward and inflated cwnd using 90ms; Wave 2 must back off
+	// and keep cwnd anchored to minRTT (30ms).
+	now := base.Add(600 * time.Millisecond)
+	cc.mu.Lock()
+	for range 3 {
+		cc.ackedBytes = 1_500_000
+		cc.lostBytes = 0
+		cc.recomputeRateLocked(90*time.Millisecond, now)
+		now = now.Add(300 * time.Millisecond)
+	}
+	rateAfterDelay := cc.targetRateBps
+	cwndAfterDelay := cc.cwnd
+	delayActive := cc.delayBackoffActive
+	cc.mu.Unlock()
+
+	if !delayActive {
+		t.Fatal("expected delayBackoffActive=true when RTT rose from 30ms to 90ms")
+	}
+	if rateAfterDelay >= rateAtBaseline {
+		t.Fatalf("target rate probed upward under queue delay: baseline=%d after=%d", rateAtBaseline, rateAfterDelay)
+	}
+	if cwndAfterDelay > cwndAtBaseline {
+		t.Fatalf("cwnd inflated from bloated RTT: baseline=%d after=%d", cwndAtBaseline, cwndAfterDelay)
+	}
+	// Verify cwnd never exceeds what 90ms BDP would have produced (must stay near 30ms BDP).
+	bloatedCwnd := congestion.ByteCount(float64(rateAfterDelay) * (90 * time.Millisecond).Seconds() * 2.0)
+	if cwndAfterDelay >= bloatedCwnd {
+		t.Fatalf("cwnd %d should stay far below bloated 90ms BDP %d", cwndAfterDelay, bloatedCwnd)
+	}
+}
+
+func TestWave2_AdaptiveCCMinRTTRefreshesAfterWindow(t *testing.T) {
+	cc := NewAdaptiveHumanCC(10_000_000, 22_500_000)
+	base := monotime.Now()
+
+	cc.mu.Lock()
+	cc.updateMinRTTLocked(25*time.Millisecond, base)
+	cc.updateMinRTTLocked(60*time.Millisecond, base.Add(2*time.Second))
+	if cc.minRTT != 25*time.Millisecond {
+		t.Fatalf("minRTT should not rise inside window: got %v", cc.minRTT)
+	}
+	// After minRTTWindow, baseline adapts to genuine route change.
+	cc.updateMinRTTLocked(60*time.Millisecond, base.Add(minRTTWindow+time.Second))
+	got := cc.minRTT
+	cc.mu.Unlock()
+
+	if got != 60*time.Millisecond {
+		t.Fatalf("expected minRTT to refresh to 60ms after window, got %v", got)
+	}
+}
+
+type captureDGConn struct {
+	sent [][]byte
+	ch   chan []byte
+}
+
+func (c *captureDGConn) SendDatagram(pkt []byte) error {
+	cp := append([]byte(nil), pkt...)
+	c.sent = append(c.sent, cp)
+	if c.ch != nil {
+		c.ch <- cp
+	}
+	return nil
+}
+
+func (c *captureDGConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestWave2_DatagramQoSPrioritizesInteractiveAndSkipsClosedAndStale(t *testing.T) {
+	keys := DeriveSessionKeys([]byte("wave2-dg-qos-psk"), [NonceSize]byte{1}, [NonceSize]byte{2})
+	sendAEAD, err := NewDatagramAEAD(keys, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvAEAD, err := NewDatagramAEAD(keys, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc := &captureDGConn{ch: make(chan []byte, 32)}
+	mux := newDatagramMux(dc, sendAEAD)
+	mux.register(1)
+	mux.register(2)
+
+	bulkFrame, err := encodeUDPFrame("1.1.1.1:443", bytes.Repeat([]byte("B"), 900))
+	if err != nil {
+		t.Fatal(err)
+	}
+	voiceFrame, err := encodeUDPFrame("162.159.130.233:50000", bytes.Repeat([]byte("V"), 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsFrame, err := encodeUDPFrame("1.1.1.1:53", bytes.Repeat([]byte("D"), 400))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue 2 bulk frames, then 5 interactive frames, then 1 closed-stream frame,
+	// then 1 stale interactive frame BEFORE starting sendLoop.
+	if err := mux.send(1, bulkFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.send(1, bulkFrame); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		if err := mux.send(1, voiceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mux.send(1, dnsFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.send(2, voiceFrame); err != nil {
+		t.Fatal(err)
+	}
+	mux.unregister(2) // stream 2 closed while its packet is still queued
+
+	// Directly push a stale interactive datagram past TTL.
+	stalePlain := make([]byte, streamIDSize+len(voiceFrame))
+	binary.BigEndian.PutUint32(stalePlain[0:streamIDSize], 1)
+	copy(stalePlain[streamIDSize:], voiceFrame)
+	mux.sendRing.Push(dgSendItem{
+		streamID:    1,
+		enqueuedAt:  time.Now().Add(-2 * defaultInteractiveDatagramTTL),
+		interactive: true,
+		pkt:         sendAEAD.Seal(stalePlain),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mux.sendOnce.Do(func() { go mux.sendLoop(ctx) })
+
+	// Expected first 6 delivered packets: 4 interactive, then 1 bulk (4:1 anti-starvation),
+	// then remaining 1 interactive (DNS), then 1 bulk. Closed + stale must be skipped.
+	const wantDelivered = 7
+	var classes []byte
+	for range wantDelivered {
+		select {
+		case pkt := <-dc.ch:
+			plain, err := recvAEAD.Open(pkt)
+			if err != nil {
+				t.Fatalf("open packet: %v", err)
+			}
+			sid := binary.BigEndian.Uint32(plain[0:streamIDSize])
+			if sid != 1 {
+				t.Fatalf("closed stream %d packet leaked onto wire", sid)
+			}
+			_, data, err := decodeUDPFrame(plain[streamIDSize:])
+			if err != nil {
+				t.Fatalf("decodeUDPFrame: %v", err)
+			}
+			classes = append(classes, data[0])
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for datagrams, got %q", string(classes))
+		}
+	}
+	wantOrder := "VVVVBDB"
+	if string(classes) != wantOrder {
+		t.Fatalf("QoS send order = %q, want %q", string(classes), wantOrder)
+	}
+
+	// Give sendLoop a moment to drain and count the closed + stale entries.
+	deadline := time.Now().Add(time.Second)
+	var expired, skipped uint64
+	for time.Now().Before(deadline) {
+		expired, skipped = mux.QoSStats()
+		if expired == 1 && skipped == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if expired != 1 || skipped != 1 {
+		t.Fatalf("QoSStats = (expired=%d, skipped=%d), want (1, 1)", expired, skipped)
+	}
+	cancel()
+	mux.close()
+	<-mux.SendDone()
+}
+
+func TestWave2_ShareURIValidateRoundTrip(t *testing.T) {
+	cases := []struct {
+		name      string
+		addr      string
+		pool      int
+		transport string
+		wantErr   bool
+	}{
+		{"valid ipv6", "[::1]:443", 8, "tcp", false},
+		{"invalid port 0", "example.org:0", 2, "tcp", true},
+		{"invalid pool 9", "example.org:443", 9, "tcp", true},
+		{"invalid transport", "example.org:443", 2, "other", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ClientProfile{
+				ServerAddr: tc.addr,
+				PoolSize:   tc.pool,
+				Transport:  tc.transport,
+				PSK:        "example-only-psk",
+				Name:       "Тест #1",
+				QUICObfs:   true,
+				BurstSmear: true,
+				SendHello:  true,
+				Mux:        true,
+				TLSDesync:  true,
+				MimicHop:   false,
+			}
+			uri, err := p.FormatShareURI()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected FormatShareURI to reject %+v, got %q", tc, uri)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FormatShareURI: %v", err)
+			}
+			got, err := ParseShareURI(uri)
+			if err != nil {
+				t.Fatalf("ParseShareURI rejected formatted URI: %v", err)
+			}
+			if got.ServerAddr != p.ServerAddr || got.PoolSize != p.PoolSize || got.Transport != p.Transport || got.Name != p.Name {
+				t.Fatalf("round-trip mismatch: got=%+v want=%+v", got, p)
+			}
+			if !got.MimicHopSet || got.MimicHop {
+				t.Fatalf("expected MimicHopSet=true MimicHop=false, got set=%v hop=%v", got.MimicHopSet, got.MimicHop)
+			}
+		})
+	}
+}
+
+func TestWave2_HandshakeSkewCheckedBeforeUserStoreMatch(t *testing.T) {
+	store := NewUserStore()
+	if err := store.Set("alice", []byte("alice-secret-psk-0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	fixedNow := time.Unix(1_700_000_000, 0)
+	staleTS := fixedNow.Add(-10 * time.Minute).Unix()
+	var nonce [NonceSize]byte
+	nonce[0] = 0x42
+	env := make([]byte, ClientEnvelopeSize)
+	copy(env[0:NonceSize], nonce[:])
+	binary.BigEndian.PutUint64(env[NonceSize:NonceSize+8], uint64(staleTS))
+
+	cPipe, sPipe := net.Pipe()
+	defer cPipe.Close()
+	defer sPipe.Close()
+
+	go func() {
+		_, _ = cPipe.Write(env)
+	}()
+	ok, _, _, _, err := ServerHandshakeMulti(sPipe, store, nil, 30*time.Second, time.Second, func() time.Time { return fixedNow })
+	if ok || !errors.Is(err, ErrClockSkew) {
+		t.Fatalf("expected (false, ErrClockSkew), got (%v, %v)", ok, err)
+	}
+}

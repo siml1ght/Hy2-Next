@@ -14,29 +14,33 @@ const (
 	defaultMaxDatagramSize = congestion.ByteCount(congestion.InitialPacketSize)
 	minAdaptiveCwndPackets = 32
 	maxAdaptiveCwndBytes   = congestion.ByteCount(16 * 1024 * 1024)
-	defaultMinRateBps      = uint64(4 * 1024 * 1024 / 8)   // 4 Mbps floor (~500 KB/s)
-	defaultMaxRateBps      = uint64(180 * 1024 * 1024 / 8) // 180 Mbps stable ceiling
+	bytesPerMbps           = uint64(1_000_000 / 8) // decimal Mbps (125,000 B/s)
+	defaultMinRateBps      = 4 * bytesPerMbps      // 4 Mbps floor
+	defaultMaxRateBps      = 180 * bytesPerMbps    // 180 Mbps stable ceiling
 	pacerMaxBurstPackets   = 16
+	minRTTWindow           = 12 * time.Second
+	queueDelayAbsThreshold = 15 * time.Millisecond
+	queueDelayRelFactor    = 1.25
 )
 
 var configuredMaxRateBps atomic.Uint64
 
 // SetDefaultMaxRateMbps sets the process-wide AdaptiveHumanCC max rate ceiling
-// in Mbps (0 resets to the built-in 180 Mbps default). Race-free.
+// in decimal Mbps (0 resets to the built-in 180 Mbps default). Race-free.
 func SetDefaultMaxRateMbps(mbps uint64) {
 	if mbps == 0 {
 		configuredMaxRateBps.Store(0)
 		return
 	}
-	configuredMaxRateBps.Store(mbps * 1024 * 1024 / 8)
+	configuredMaxRateBps.Store(mbps * bytesPerMbps)
 }
 
-// DefaultMaxRateMbps returns the active AdaptiveHumanCC max rate ceiling in Mbps.
+// DefaultMaxRateMbps returns the active AdaptiveHumanCC max rate ceiling in decimal Mbps.
 func DefaultMaxRateMbps() uint64 {
 	if v := configuredMaxRateBps.Load(); v > 0 {
-		return v * 8 / (1024 * 1024)
+		return v / bytesPerMbps
 	}
-	return defaultMaxRateBps * 8 / (1024 * 1024)
+	return defaultMaxRateBps / bytesPerMbps
 }
 
 // AdaptiveHumanCC implements both hynext.CongestionController and
@@ -58,10 +62,13 @@ type AdaptiveHumanCC struct {
 	maxCwnd         congestion.ByteCount
 
 	// Delivery rate & recovery epoch tracking
-	targetRateBps     uint64
-	minRateBps        uint64
-	maxRateBps        uint64
-	largestSentPacket congestion.PacketNumber
+	targetRateBps      uint64
+	minRateBps         uint64
+	maxRateBps         uint64
+	minRTT             time.Duration
+	minRTTUpdatedAt    monotime.Time
+	delayBackoffActive bool
+	largestSentPacket  congestion.PacketNumber
 	recoveryEndPacket congestion.PacketNumber
 	hasRecoveryEpoch  bool
 	ackedBytes        uint64
@@ -84,7 +91,7 @@ var gainWave = [...]float64{1.25, 1.0, 0.90, 1.05, 1.15, 0.95, 1.0, 1.10}
 // NewAdaptiveHumanCC constructs an AdaptiveHumanCC tuned for high-BDP routes.
 func NewAdaptiveHumanCC(initialRateBps, maxRateBps uint64) *AdaptiveHumanCC {
 	if initialRateBps == 0 {
-		initialRateBps = uint64(40 * 1024 * 1024 / 8) // 40 Mbps (~5.0 MB/s) initial ramp
+		initialRateBps = 40 * bytesPerMbps // 40 Mbps (5.0 MB/s) initial ramp
 	}
 	if maxRateBps == 0 {
 		if v := configuredMaxRateBps.Load(); v > 0 {
@@ -204,6 +211,23 @@ func (c *AdaptiveHumanCC) PacingDelay(packetSize int) time.Duration {
 	return time.Duration(float64(packetSize) / c.effectiveRateLocked() * float64(time.Second))
 }
 
+func (c *AdaptiveHumanCC) updateMinRTTLocked(rtt time.Duration, now monotime.Time) {
+	if rtt <= 0 {
+		return
+	}
+	if c.minRTT == 0 || rtt <= c.minRTT || now.Sub(c.minRTTUpdatedAt) >= minRTTWindow {
+		c.minRTT = rtt
+		c.minRTTUpdatedAt = now
+	}
+}
+
+// MinRTT returns the currently tracked baseline minimum RTT.
+func (c *AdaptiveHumanCC) MinRTT() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.minRTT
+}
+
 func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Time) {
 	if c.inRecovery {
 		return
@@ -211,6 +235,7 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 	if now.IsZero() {
 		now = monotime.Now()
 	}
+	c.updateMinRTTLocked(rtt, now)
 	elapsed := now.Sub(c.windowStart)
 	minWindow := 250 * time.Millisecond
 	if c.slowStart {
@@ -226,11 +251,28 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 		lossRatio = float64(c.lostBytes) / float64(total)
 	}
 
-	if measuredBps > c.targetRateBps {
-		c.targetRateBps = uint64(float64(c.targetRateBps)*0.5 + float64(measuredBps)*0.5)
-	} else if lossRatio < 0.05 {
-		// Probe upward gently when loss is mild (typical evening ISP jitter).
-		c.targetRateBps = uint64(float64(c.targetRateBps) * 1.12)
+	delayElevated := false
+	if rtt > 0 && c.minRTT > 0 {
+		queueDelay := rtt - c.minRTT
+		relThresh := time.Duration(float64(c.minRTT) * (queueDelayRelFactor - 1.0))
+		thresh := max(queueDelayAbsThreshold, relThresh)
+		delayElevated = queueDelay > thresh
+	}
+
+	if delayElevated {
+		// Suspend upward probing when queueing delay grows above baseline minRTT
+		// to prevent bufferbloat while preserving gainWave/jitterMult stealth.
+		c.slowStart = false
+		c.delayBackoffActive = true
+		c.targetRateBps = uint64(float64(c.targetRateBps) * 0.90)
+	} else {
+		c.delayBackoffActive = false
+		if measuredBps > c.targetRateBps {
+			c.targetRateBps = uint64(float64(c.targetRateBps)*0.5 + float64(measuredBps)*0.5)
+		} else if lossRatio < 0.05 {
+			// Probe upward gently when loss is mild (typical evening ISP jitter).
+			c.targetRateBps = uint64(float64(c.targetRateBps) * 1.12)
+		}
 	}
 	if c.targetRateBps < c.minRateBps {
 		c.targetRateBps = c.minRateBps
@@ -239,9 +281,18 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 		c.targetRateBps = c.maxRateBps
 	}
 
-	// Keep cwnd proportional to BDP * 2 so single-packet loss never starves the pipe.
-	if rtt > 0 {
-		bdp := congestion.ByteCount(float64(c.targetRateBps) * rtt.Seconds() * 2.0)
+	// Anchor cwnd to baseline minRTT (never bloated RTT) so queue growth cannot
+	// self-amplify into bufferbloat.
+	baseRTT := c.minRTT
+	if baseRTT <= 0 {
+		baseRTT = rtt
+	}
+	if baseRTT > 0 {
+		cwndMult := 2.0
+		if delayElevated {
+			cwndMult = 1.5
+		}
+		bdp := congestion.ByteCount(float64(c.targetRateBps) * baseRTT.Seconds() * cwndMult)
 		if bdp < c.minCwnd {
 			bdp = c.minCwnd
 		}

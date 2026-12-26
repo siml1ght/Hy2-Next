@@ -34,7 +34,7 @@ func main() {
 	udpPortRange := flag.String("udp-port-range", "", "Optional UDP port range for QUIC port hopping (e.g. 19400-19499)")
 	useTLS := flag.Bool("tls", true, "Wrap TCP transport in TLS 1.3 (recommended against DPI)")
 	useMux := flag.Bool("mux", true, "Multiplex SOCKS5 streams over persistent tunnel(s)")
-	poolSize := flag.Int("pool", 2, "Number of parallel mux tunnels (round-robin, 1..8)")
+	poolSize := flag.Int("pool", 2, "Number of parallel mux tunnels (EWMA throughput preference, round-robin on ties, 1..8)")
 	tlsSNI := flag.String("tls-sni", "example.com", "TLS ServerName (SNI) to send in ClientHello")
 	tlsFP := flag.String("tls-fp", "auto", "TLS ClientHello fingerprint: auto (OS-matched), chrome, firefox, or go")
 	tlsDesync := flag.Bool("tls-desync", true, "Split initial TLS ClientHello across TCP writes against DPI")
@@ -70,6 +70,7 @@ func main() {
 		*sendHello = prof.SendHello
 		*useMux = prof.Mux
 		*tlsDesync = prof.TLSDesync
+		*mimicHop = resolveClientMimicHop(*mimicHop, prof)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(*quicObfsMode))
@@ -254,4 +255,17 @@ func main() {
 	if err := cli.Serve(ln); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Fatalf("hynext-client: serve: %v", err)
 	}
+}
+
+func resolveClientMimicHop(cliMimicHop string, prof *hynext.ClientProfile) string {
+	if prof == nil || !prof.MimicHopSet {
+		return cliMimicHop
+	}
+	if !prof.MimicHop {
+		return ""
+	}
+	if cliMimicHop != "" {
+		return cliMimicHop
+	}
+	return "builtin"
 }

@@ -294,7 +294,7 @@ func TestWave11_ExpiredDatagramWriteDeadline(t *testing.T) {
 		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
 	}
 	dg.sendRing.mu.Lock()
-	queued := dg.sendRing.count
+	queued := dg.sendRing.hiCount + dg.sendRing.loCount
 	dg.sendRing.mu.Unlock()
 	if queued != 0 {
 		t.Fatalf("expired deadline must not enqueue datagram, got queued=%d", queued)
@@ -330,7 +330,7 @@ func TestWave11_WriteAfterAssociationCanceled(t *testing.T) {
 		t.Fatalf("expected net.ErrClosed after cancel, got %v", err)
 	}
 	dg.sendRing.mu.Lock()
-	queued := dg.sendRing.count
+	queued := dg.sendRing.hiCount + dg.sendRing.loCount
 	dg.sendRing.mu.Unlock()
 	if queued != 0 {
 		t.Fatalf("canceled association must not enqueue datagram, got queued=%d", queued)
@@ -413,6 +413,7 @@ func TestWave11_DatagramSenderExitsOnTransportClose(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	dg.register(1)
 	go dg.run(ctx)
 
 	if err := dg.send(1, []byte("hello")); err != nil {

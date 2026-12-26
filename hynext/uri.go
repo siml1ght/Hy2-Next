@@ -32,6 +32,7 @@ type ClientProfile struct {
 	Mux          bool
 	TLSDesync    bool
 	MimicHop     bool
+	MimicHopSet  bool
 	MaxRateMbps  int
 }
 
@@ -83,6 +84,7 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		Mux:          parseBoolParam(q.Get("mux"), true),
 		TLSDesync:    parseBoolParam(q.Get("desync"), true),
 		MimicHop:     parseBoolParam(q.Get("mimic_hop"), true),
+		MimicHopSet:  q.Has("mimic_hop"),
 		MaxRateMbps:  180,
 	}
 	if p.QUICObfsMode == "" {
@@ -134,21 +136,61 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 	return p, nil
 }
 
-// FormatShareURI encodes p into a canonical "hynext://..." share link.
-func (p *ClientProfile) FormatShareURI() (string, error) {
+// Validate checks that p can be encoded and re-imported cleanly by ParseShareURI.
+func (p *ClientProfile) Validate() error {
 	if p == nil {
-		return "", errors.New("hynext: nil ClientProfile")
+		return errors.New("hynext: nil ClientProfile")
 	}
 	if p.ServerAddr == "" || p.PSK == "" {
-		return "", errors.New("hynext: ServerAddr and PSK are required")
+		return errors.New("hynext: ServerAddr and PSK are required")
 	}
-	if _, _, err := net.SplitHostPort(p.ServerAddr); err != nil {
-		return "", fmt.Errorf("hynext: ServerAddr must be host:port: %w", err)
+	host, portStr, err := net.SplitHostPort(p.ServerAddr)
+	if err != nil || host == "" {
+		return fmt.Errorf("hynext: ServerAddr must be host:port: %w", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("hynext: invalid URI port %q", portStr)
+	}
+	if mode := strings.ToLower(strings.TrimSpace(p.QUICObfsMode)); mode != "" {
+		switch ObfsMode(mode) {
+		case ObfsModeRaw, ObfsModeSTUN:
+		default:
+			return fmt.Errorf("hynext: unsupported obfs_mode %q in URI", p.QUICObfsMode)
+		}
+	}
+	if fp := strings.ToLower(strings.TrimSpace(p.Fingerprint)); fp != "" {
+		switch fp {
+		case "auto", "chrome", "firefox", "go":
+		default:
+			return fmt.Errorf("hynext: unsupported fp %q in URI", p.Fingerprint)
+		}
+	}
+	if tr := strings.ToLower(strings.TrimSpace(p.Transport)); tr != "" {
+		switch tr {
+		case "auto", "quic", "tcp":
+		default:
+			return fmt.Errorf("hynext: unsupported transport %q in URI", p.Transport)
+		}
+	}
+	if p.PoolSize != 0 && (p.PoolSize < 1 || p.PoolSize > 8) {
+		return fmt.Errorf("hynext: URI pool %d out of range [1, 8]", p.PoolSize)
+	}
+	if p.MaxRateMbps < 0 {
+		return fmt.Errorf("hynext: invalid URI max_rate %d", p.MaxRateMbps)
 	}
 	if p.UDPPortRange != "" {
 		if _, err := ParsePortRange(p.UDPPortRange); err != nil {
-			return "", err
+			return err
 		}
+	}
+	return nil
+}
+
+// FormatShareURI encodes p into a canonical "hynext://..." share link.
+func (p *ClientProfile) FormatShareURI() (string, error) {
+	if err := p.Validate(); err != nil {
+		return "", err
 	}
 	q := url.Values{}
 	if p.SNI != "" {

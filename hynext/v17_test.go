@@ -92,7 +92,7 @@ func TestAdaptiveCCMaxRateMbpsConfig(t *testing.T) {
 		t.Fatalf("DefaultMaxRateMbps = %d, want 250", got)
 	}
 	cc := NewAdaptiveHumanCC(0, 0)
-	wantBytes := uint64(250 * 1024 * 1024 / 8)
+	wantBytes := uint64(250 * 1_000_000 / 8)
 	if cc.maxRateBps != wantBytes {
 		t.Fatalf("maxRateBps = %d, want %d", cc.maxRateBps, wantBytes)
 	}

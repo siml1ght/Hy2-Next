@@ -422,20 +422,173 @@ func (st *dgRecvState) checkReplayWindow(seq uint64, commit bool) bool {
 	return true
 }
 
+const (
+	defaultInteractiveDatagramMaxBytes = 320
+	defaultInteractiveDatagramTTL      = 250 * time.Millisecond
+	dgHiRingCap                        = 128
+	dgLoRingCap                        = 256
+	dgHiBurstLimit                     = 4
+)
+
+type dgSendItem struct {
+	streamID    uint32
+	enqueuedAt  time.Time
+	interactive bool
+	pkt         []byte
+}
+
+// dgSendQueue is a bounded two-class (interactive / bulk) priority ring queue
+// with 4:1 weighted scheduling so interactive voice/DNS datagrams cut ahead of
+// bulk UDP without starving bulk traffic.
+type dgSendQueue struct {
+	mu        sync.Mutex
+	hi        []dgSendItem
+	hiHead    int
+	hiCount   int
+	lo        []dgSendItem
+	loHead    int
+	loCount   int
+	hiStreak  int
+	closed    bool
+	droppedHi atomic.Uint64
+	droppedLo atomic.Uint64
+	notify    chan struct{}
+}
+
+func newDGSendQueue() *dgSendQueue {
+	return &dgSendQueue{
+		hi:     make([]dgSendItem, dgHiRingCap),
+		lo:     make([]dgSendItem, dgLoRingCap),
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *dgSendQueue) Push(item dgSendItem) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	if item.interactive {
+		if q.hiCount == len(q.hi) {
+			q.hi[q.hiHead] = dgSendItem{}
+			q.hiHead = (q.hiHead + 1) % len(q.hi)
+			q.hiCount--
+			q.droppedHi.Add(1)
+		}
+		tail := (q.hiHead + q.hiCount) % len(q.hi)
+		q.hi[tail] = item
+		q.hiCount++
+	} else {
+		if q.loCount == len(q.lo) {
+			q.lo[q.loHead] = dgSendItem{}
+			q.loHead = (q.loHead + 1) % len(q.lo)
+			q.loCount--
+			q.droppedLo.Add(1)
+		}
+		tail := (q.loHead + q.loCount) % len(q.lo)
+		q.lo[tail] = item
+		q.loCount++
+	}
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *dgSendQueue) Pop(ctx context.Context) (dgSendItem, bool) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return dgSendItem{}, false
+		}
+		if q.hiCount > 0 && (q.loCount == 0 || q.hiStreak < dgHiBurstLimit) {
+			item := q.hi[q.hiHead]
+			q.hi[q.hiHead] = dgSendItem{}
+			q.hiHead = (q.hiHead + 1) % len(q.hi)
+			q.hiCount--
+			q.hiStreak++
+			q.mu.Unlock()
+			return item, true
+		}
+		if q.loCount > 0 {
+			item := q.lo[q.loHead]
+			q.lo[q.loHead] = dgSendItem{}
+			q.loHead = (q.loHead + 1) % len(q.lo)
+			q.loCount--
+			q.hiStreak = 0
+			q.mu.Unlock()
+			return item, true
+		}
+		q.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return dgSendItem{}, false
+		case <-q.notify:
+		}
+	}
+}
+
+func (q *dgSendQueue) CloseAndDrain() {
+	q.mu.Lock()
+	q.closed = true
+	clear(q.hi)
+	clear(q.lo)
+	q.hiHead = 0
+	q.hiCount = 0
+	q.loHead = 0
+	q.loCount = 0
+	q.hiStreak = 0
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *dgSendQueue) Dropped() uint64 {
+	return q.droppedHi.Load() + q.droppedLo.Load()
+}
+
+// isInteractiveUDPFrame classifies an encoded [addrLen(2)][addr][dataLen(2)][data]
+// frame without allocations. DNS (:53) and small datagrams (<= 320 B, typical
+// Opus voice / game ticks) are marked interactive.
+func isInteractiveUDPFrame(frame []byte) bool {
+	if len(frame) < 4 {
+		return false
+	}
+	addrLen := int(binary.BigEndian.Uint16(frame[0:2]))
+	if 2+addrLen+2 > len(frame) {
+		return false
+	}
+	addr := frame[2 : 2+addrLen]
+	if len(addr) >= 3 && addr[len(addr)-3] == ':' && addr[len(addr)-2] == '5' && addr[len(addr)-1] == '3' {
+		return true
+	}
+	dataLen := int(binary.BigEndian.Uint16(frame[2+addrLen : 2+addrLen+2]))
+	return dataLen <= defaultInteractiveDatagramMaxBytes
+}
+
 // datagramMux multiplexes unreliable RFC 9221 QUIC DATAGRAM frames across
 // logical UDP stream IDs using [streamID(4)][udpFrame] inside DatagramAEAD.
-// Outgoing sends are decoupled through a bounded drop-oldest ring so callers
+// Outgoing sends are decoupled through a bounded priority send queue so callers
 // (and Close) never block on quic-go's finite datagram queue.
 type datagramMux struct {
 	conn DatagramConn
 	aead *DatagramAEAD
 
-	sendRing     *udpRingQueue
-	maxWireBytes atomic.Int32
-	sendOnce     sync.Once
-	sendDone     chan struct{}
-	sendErrors   atomic.Uint64
-	sendTooLarge atomic.Uint64
+	sendRing           *dgSendQueue
+	maxWireBytes       atomic.Int32
+	sendOnce           sync.Once
+	sendDone           chan struct{}
+	sendErrors         atomic.Uint64
+	sendTooLarge       atomic.Uint64
+	expiredInteractive atomic.Uint64
+	skippedClosed      atomic.Uint64
 
 	mu      sync.RWMutex
 	streams map[uint32]*udpRingQueue
@@ -446,7 +599,7 @@ func newDatagramMux(conn DatagramConn, aead *DatagramAEAD) *datagramMux {
 	m := &datagramMux{
 		conn:     conn,
 		aead:     aead,
-		sendRing: newUDPRingQueue(defaultUDPRingCap),
+		sendRing: newDGSendQueue(),
 		sendDone: make(chan struct{}),
 		streams:  make(map[uint32]*udpRingQueue),
 	}
@@ -463,6 +616,18 @@ func (m *datagramMux) SendDone() <-chan struct{} {
 // Stats returns (droppedFromRing, sendErrors, tooLargeErrors).
 func (m *datagramMux) Stats() (dropped, errs, tooLarge uint64) {
 	return m.sendRing.Dropped(), m.sendErrors.Load(), m.sendTooLarge.Load()
+}
+
+// QoSStats returns (expiredInteractive, skippedClosedStream).
+func (m *datagramMux) QoSStats() (expiredInteractive, skippedClosed uint64) {
+	return m.expiredInteractive.Load(), m.skippedClosed.Load()
+}
+
+func (m *datagramMux) isStreamActive(streamID uint32) bool {
+	m.mu.RLock()
+	_, ok := m.streams[streamID]
+	m.mu.RUnlock()
+	return ok
 }
 
 func (m *datagramMux) register(streamID uint32) *udpRingQueue {
@@ -507,21 +672,35 @@ func (m *datagramMux) send(streamID uint32, frame []byte) error {
 	plain := make([]byte, streamIDSize+len(frame))
 	binary.BigEndian.PutUint32(plain[0:streamIDSize], streamID)
 	copy(plain[streamIDSize:], frame)
-	m.sendRing.Push(m.aead.Seal(plain))
+	m.sendRing.Push(dgSendItem{
+		streamID:    streamID,
+		enqueuedAt:  time.Now(),
+		interactive: isInteractiveUDPFrame(frame),
+		pkt:         m.aead.Seal(plain),
+	})
 	return nil
 }
 
-// sendLoop drains sendRing onto the underlying QUIC DatagramConn. On a dynamic
-// DatagramTooLargeError, maxWireBytes is shrunk so subsequent datagrams fall
-// back to the ordered stream (that single unreliable datagram is dropped).
+// sendLoop drains sendRing onto the underlying QUIC DatagramConn. Closed-stream
+// packets and stale interactive datagrams are skipped before hitting the wire.
+// On a dynamic DatagramTooLargeError, maxWireBytes is shrunk so subsequent
+// datagrams fall back to the ordered stream.
 func (m *datagramMux) sendLoop(ctx context.Context) {
 	defer close(m.sendDone)
 	for {
-		pkt, ok := m.sendRing.Pop(ctx)
+		item, ok := m.sendRing.Pop(ctx)
 		if !ok {
 			return
 		}
-		if err := m.conn.SendDatagram(pkt); err != nil {
+		if !m.isStreamActive(item.streamID) {
+			m.skippedClosed.Add(1)
+			continue
+		}
+		if item.interactive && time.Since(item.enqueuedAt) > defaultInteractiveDatagramTTL {
+			m.expiredInteractive.Add(1)
+			continue
+		}
+		if err := m.conn.SendDatagram(item.pkt); err != nil {
 			var tooLarge *quic.DatagramTooLargeError
 			if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
 				m.sendTooLarge.Add(1)

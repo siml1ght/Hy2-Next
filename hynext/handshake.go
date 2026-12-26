@@ -338,6 +338,10 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 	tsTime := time.Unix(ts, 0)
 	cur := now()
 	skew := cur.Sub(tsTime).Abs()
+	if skew > maxSkew {
+		_ = conn.SetDeadline(time.Time{})
+		return false, newReplayConn(conn, buf[:]), nil, "", ErrClockSkew
+	}
 
 	var userID string
 	var matchedPSK []byte
@@ -345,10 +349,6 @@ func ServerHandshakeMulti(conn net.Conn, store *UserStore, cache *ReplayCache, m
 	var tagOK bool
 	if store != nil {
 		userID, matchedPSK, clientPadLen, tagOK = store.Match(ts, clientNonce, maskedPad, tag)
-	}
-	if skew > maxSkew {
-		_ = conn.SetDeadline(time.Time{})
-		return false, newReplayConn(conn, buf[:]), nil, "", ErrClockSkew
 	}
 	if !tagOK || clientPadLen > maxHandshakePad {
 		_ = conn.SetDeadline(time.Time{})
