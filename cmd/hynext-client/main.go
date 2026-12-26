@@ -64,6 +64,7 @@ func main() {
 		if prof.QUICObfsMode != "" {
 			*quicObfsMode = prof.QUICObfsMode
 		}
+		*quicObfsV2 = prof.QUICObfsV2
 		if prof.MaxRateMbps > 0 {
 			*maxRateMbps = uint64(prof.MaxRateMbps)
 		}

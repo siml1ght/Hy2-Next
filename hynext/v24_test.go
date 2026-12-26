@@ -770,3 +770,44 @@ func TestV24_PerformDTLSHandshakeCancelAndDeadlineClean(t *testing.T) {
 		t.Fatalf("PerformDTLSHandshake took %v after cancel (expected <150ms)", elapsed)
 	}
 }
+
+func TestV24_ShareURIObfsV2RoundTrip(t *testing.T) {
+	p := ClientProfile{
+		Name:         "DTLS-v2-fallback",
+		ServerAddr:   "example.org:19443",
+		PSK:          "example-only-psk-0123456789abcdef",
+		QUICObfs:     true,
+		QUICObfsMode: "dtls",
+		QUICObfsV2:   true,
+		BurstSmear:   true,
+		SendHello:    true,
+		Mux:          true,
+		TLSDesync:    true,
+		MimicHop:     true,
+	}
+	uri, err := p.FormatShareURI()
+	if err != nil {
+		t.Fatalf("FormatShareURI: %v", err)
+	}
+	got, err := ParseShareURI(uri)
+	if err != nil {
+		t.Fatalf("ParseShareURI: %v", err)
+	}
+	if got.QUICObfsMode != "dtls" || !got.QUICObfsV2 {
+		t.Fatalf("expected obfs_mode=dtls obfs_v2=true, got mode=%q v2=%v", got.QUICObfsMode, got.QUICObfsV2)
+	}
+
+	pDefault := p
+	pDefault.QUICObfsV2 = false
+	uriDef, err := pDefault.FormatShareURI()
+	if err != nil {
+		t.Fatalf("FormatShareURI default: %v", err)
+	}
+	gotDef, err := ParseShareURI(uriDef)
+	if err != nil {
+		t.Fatalf("ParseShareURI default: %v", err)
+	}
+	if gotDef.QUICObfsV2 {
+		t.Fatalf("expected default obfs_v2=false, got true")
+	}
+}

@@ -27,6 +27,7 @@ type ClientProfile struct {
 	QUICObfs     bool
 	QUICObfsPSK  string
 	QUICObfsMode string
+	QUICObfsV2   bool
 	BurstSmear   bool
 	SendHello    bool
 	Mux          bool
@@ -79,6 +80,7 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		QUICObfs:     parseBoolParam(q.Get("obfs"), true),
 		QUICObfsPSK:  strings.TrimSpace(q.Get("obfs_psk")),
 		QUICObfsMode: strings.ToLower(strings.TrimSpace(q.Get("obfs_mode"))),
+		QUICObfsV2:   parseBoolParam(q.Get("obfs_v2"), false),
 		BurstSmear:   parseBoolParam(q.Get("smear"), true),
 		SendHello:    parseBoolParam(q.Get("hello"), true),
 		Mux:          parseBoolParam(q.Get("mux"), true),
@@ -239,6 +241,9 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	}
 	if mode != "" && mode != string(ObfsModeRaw) {
 		q.Set("obfs_mode", mode)
+	}
+	if p.QUICObfsV2 {
+		q.Set("obfs_v2", "1")
 	}
 	if !p.BurstSmear {
 		q.Set("smear", "0")
