@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"hash/crc32"
 	"io"
 	"net"
 	"sync"
@@ -31,8 +32,15 @@ const (
 	obfsMaxTrackedPeers = 4096
 	obfsPeerTTL         = 15 * time.Minute
 
-	stunHeaderSize = 20 // RFC 5389 §6: type(2) + length(2) + magic cookie(4) + transaction ID(12)
-	dtlsHeaderSize = 13 // RFC 6347 §4.1: content_type(1) + version(2) + epoch(2) + seq(6) + length(2)
+	stunHeaderSize      = 20 // RFC 5389 §6: type(2) + length(2) + magic cookie(4) + transaction ID(12)
+	stunDataAttrHdrSize = 4  // RFC 5766 §14.4 DATA TLV header: type(2) + length(2)
+	stunFPAttrSize      = 8  // RFC 5389 §15.5 FINGERPRINT TLV: type(2) + length(2) + crc32(4)
+	stunAttrData        = uint16(0x0013)
+	stunAttrFingerprint = uint16(0x8028)
+	stunFPXOR           = uint32(0x5354554E)
+	stunMsgTypeSendInd  = uint16(0x0016) // RFC 5766 Send Indication (c2s)
+	stunMsgTypeDataInd  = uint16(0x0017) // RFC 5766 Data Indication (s2c)
+	dtlsHeaderSize      = 13             // RFC 6347 §4.1: content_type(1) + version(2) + epoch(2) + seq(6) + length(2)
 
 	dtlsContentTypeAppData byte = 0x17
 	dtlsVersion12Major     byte = 0xfe
@@ -95,12 +103,12 @@ func obfsIntToMode(v int32) ObfsMode {
 
 var (
 	stunMagicCookie = [4]byte{0x21, 0x12, 0xA4, 0x42}
-	// Request/indication types only (no 0x0101 response class on wire).
+	// Legacy request/indication types (kept for v2/pre-v0.25.3 receive compatibility).
 	stunMsgTypes = [2]uint16{0x0001, 0x0011}
 )
 
 func isValidSTUNMsgType(t uint16) bool {
-	return t == 0x0001 || t == 0x0011
+	return t == 0x0001 || t == 0x0011 || t == stunMsgTypeSendInd || t == stunMsgTypeDataInd
 }
 
 var defaultObfsMode atomic.Int32
@@ -520,6 +528,41 @@ func isValidSTUNHeader(buf []byte, totalLen int) bool {
 		msgLen%4 == 0 && int(msgLen) == totalLen-stunHeaderSize
 }
 
+// parseSTUNTLVData validates RFC 5766/5389 TURN Indication TLV framing:
+// DATA (0x0013, 4-byte padded) followed by FINGERPRINT (0x8028, CRC-32 XOR 0x5354554E).
+func parseSTUNTLVData(buf []byte, totalLen int) (headerEnd int, data []byte, ok bool) {
+	if totalLen < stunHeaderSize+stunDataAttrHdrSize+ObfsSaltSize+obfsPadLenSize+stunFPAttrSize {
+		return 0, nil, false
+	}
+	if !isValidSTUNHeader(buf, totalLen) {
+		return 0, nil, false
+	}
+	if binary.BigEndian.Uint16(buf[stunHeaderSize:stunHeaderSize+2]) != stunAttrData {
+		return 0, nil, false
+	}
+	attrLen := int(binary.BigEndian.Uint16(buf[stunHeaderSize+2 : stunHeaderSize+4]))
+	if attrLen <= ObfsSaltSize+obfsPadLenSize {
+		return 0, nil, false
+	}
+	padded := (attrLen + 3) &^ 3
+	fpStart := stunHeaderSize + stunDataAttrHdrSize + padded
+	if fpStart+stunFPAttrSize != totalLen {
+		return 0, nil, false
+	}
+	if binary.BigEndian.Uint16(buf[fpStart:fpStart+2]) != stunAttrFingerprint ||
+		binary.BigEndian.Uint16(buf[fpStart+2:fpStart+4]) != 4 {
+		return 0, nil, false
+	}
+	// RFC 5389 §15.5: CRC-32 is computed over the STUN message up to FINGERPRINT,
+	// with the header message length already including the 8-byte FINGERPRINT attr.
+	expected := crc32.ChecksumIEEE(buf[:fpStart]) ^ stunFPXOR
+	actual := binary.BigEndian.Uint32(buf[fpStart+4 : fpStart+8])
+	if actual != expected {
+		return 0, nil, false
+	}
+	return stunHeaderSize + stunDataAttrHdrSize, buf[stunHeaderSize+stunDataAttrHdrSize : stunHeaderSize+stunDataAttrHdrSize+attrLen], true
+}
+
 func (o *ObfsPacketConn) tryDecrypt(enc, scratch, dst []byte, checkQUIC bool) (int, bool) {
 	if len(enc) <= ObfsSaltSize+obfsPadLenSize {
 		return 0, false
@@ -654,9 +697,17 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		wireMode, wireProto, dtlsSeq = o.peerWireState(addr)
 	}
 	prefixLen := 0
+	suffixLen := 0
+	useSTUNTLV := false
 	switch wireMode {
 	case obfsModeSTUNInt:
-		prefixLen = stunHeaderSize
+		if wireProto == obfsProtoV3 {
+			prefixLen = stunHeaderSize + stunDataAttrHdrSize
+			suffixLen = stunFPAttrSize
+			useSTUNTLV = true
+		} else {
+			prefixLen = stunHeaderSize
+		}
 	case obfsModeDTLSInt:
 		prefixLen = dtlsHeaderSize
 	}
@@ -666,26 +717,34 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	padLen := 0
 	limit := 0
-	maxRoom := obfsMaxPacketBytes - (prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + tagLen)
+	maxRoom := obfsMaxPacketBytes - (prefixLen + suffixLen + ObfsSaltSize + obfsPadLenSize + len(p) + tagLen)
 	if maxRoom > 0 {
 		limit = min(obfsMaxRandomPad, maxRoom)
 		padLen = cryptoRandInt(0, limit)
 	}
+	fragLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
+	alignPad := 0
 	if wireMode == obfsModeSTUNInt {
 		// RFC 5389 §6: Message Length MUST be a multiple of 4 bytes.
-		bodyLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
-		if rem := bodyLen % 4; rem != 0 {
-			add := 4 - rem
-			if padLen+add <= limit {
-				padLen += add
-			} else if padLen >= rem {
-				padLen -= rem
-			} else {
-				padLen += add
+		if useSTUNTLV {
+			if rem := fragLen % 4; rem != 0 {
+				alignPad = 4 - rem
+			}
+		} else {
+			if rem := fragLen % 4; rem != 0 {
+				add := 4 - rem
+				if padLen+add <= limit {
+					padLen += add
+				} else if padLen >= rem {
+					padLen -= rem
+				} else {
+					padLen += add
+				}
+				fragLen = ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
 			}
 		}
 	}
-	need := prefixLen + ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
+	need := prefixLen + fragLen + alignPad + suffixLen
 	var out []byte
 	var pooled *[]byte
 	if need <= obfsDefaultBufSize {
@@ -696,18 +755,36 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		out = make([]byte, need)
 	}
 	encStart := 0
-	fragLen := ObfsSaltSize + obfsPadLenSize + len(p) + padLen + tagLen
 	switch wireMode {
 	case obfsModeSTUNInt:
-		// Valid 20-byte RFC 5389 STUN header with random type and transaction ID.
-		msgType := stunMsgTypes[cryptoRandInt(0, len(stunMsgTypes)-1)]
-		binary.BigEndian.PutUint16(out[0:2], msgType)
-		binary.BigEndian.PutUint16(out[2:4], uint16(fragLen))
-		copy(out[4:8], stunMagicCookie[:])
-		if _, err := io.ReadFull(rand.Reader, out[8:20]); err != nil {
-			return 0, err
+		if useSTUNTLV {
+			// RFC 5766 TURN Send Indication (client) / Data Indication (server auto)
+			// wrapping encrypted body inside a valid DATA (0x0013) TLV + FINGERPRINT (0x8028).
+			msgType := stunMsgTypeSendInd
+			if o.mode.Load() == obfsModeAutoInt {
+				msgType = stunMsgTypeDataInd
+			}
+			msgLen := stunDataAttrHdrSize + fragLen + alignPad + stunFPAttrSize
+			binary.BigEndian.PutUint16(out[0:2], msgType)
+			binary.BigEndian.PutUint16(out[2:4], uint16(msgLen))
+			copy(out[4:8], stunMagicCookie[:])
+			if _, err := io.ReadFull(rand.Reader, out[8:20]); err != nil {
+				return 0, err
+			}
+			binary.BigEndian.PutUint16(out[20:22], stunAttrData)
+			binary.BigEndian.PutUint16(out[22:24], uint16(fragLen))
+			encStart = stunHeaderSize + stunDataAttrHdrSize
+		} else {
+			// Legacy v2 20-byte STUN header.
+			msgType := stunMsgTypes[cryptoRandInt(0, len(stunMsgTypes)-1)]
+			binary.BigEndian.PutUint16(out[0:2], msgType)
+			binary.BigEndian.PutUint16(out[2:4], uint16(fragLen))
+			copy(out[4:8], stunMagicCookie[:])
+			if _, err := io.ReadFull(rand.Reader, out[8:20]); err != nil {
+				return 0, err
+			}
+			encStart = stunHeaderSize
 		}
-		encStart = stunHeaderSize
 	case obfsModeDTLSInt:
 		// Authentic 13-byte RFC 6347 DTLS 1.2 Application Data header.
 		writeDTLSHeader(out[0:dtlsHeaderSize], dtlsSeq, fragLen)
@@ -718,7 +795,8 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, err
 	}
 	// Build plaintext in-place after the 16B IV, then encrypt in-place with AES-256-CTR.
-	body := out[encStart+ObfsSaltSize : need-tagLen]
+	encEnd := encStart + fragLen
+	body := out[encStart+ObfsSaltSize : encEnd-tagLen]
 	body[0] = byte(padLen)
 	copy(body[1:1+len(p)], p)
 	if padLen > 0 {
@@ -727,9 +805,19 @@ func (o *ObfsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if wireProto == obfsProtoV3 {
 		o.xorStreamV3(body, body, iv)
 		tag := o.computeV3Tag(byte(wireMode), out[:encStart], iv, body)
-		copy(out[need-obfsV3TagSize:], tag[:])
+		copy(out[encEnd-obfsV3TagSize:encEnd], tag[:])
 	} else {
 		o.xorStream(body, body, iv)
+	}
+	if useSTUNTLV {
+		if alignPad > 0 {
+			clear(out[encEnd : encEnd+alignPad])
+		}
+		fpStart := encEnd + alignPad
+		binary.BigEndian.PutUint16(out[fpStart:fpStart+2], stunAttrFingerprint)
+		binary.BigEndian.PutUint16(out[fpStart+2:fpStart+4], 4)
+		fp := crc32.ChecksumIEEE(out[:fpStart]) ^ stunFPXOR
+		binary.BigEndian.PutUint32(out[fpStart+4:fpStart+8], fp)
 	}
 	_, err := o.PacketConn.WriteTo(out, o.hopWriteAddr(addr))
 	if err != nil {
@@ -746,7 +834,7 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	maxPrefix := 0
 	switch mode {
 	case obfsModeSTUNInt, obfsModeAutoInt:
-		maxPrefix = stunHeaderSize
+		maxPrefix = stunHeaderSize + stunDataAttrHdrSize + stunFPAttrSize
 	case obfsModeDTLSInt:
 		maxPrefix = dtlsHeaderSize
 	}
@@ -818,6 +906,12 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 					return nPayload, o.restoreCanonicalAddr(addr), nil
 				}
 			}
+			if hdrEnd, stunData, ok := parseSTUNTLVData(buf, n); ok {
+				if nPayload, ok := o.tryOpenV3(byte(obfsModeSTUNInt), buf[:hdrEnd], stunData, scratch, p, checkQUIC); ok {
+					o.recordPeerMode(addr, obfsModeSTUNInt, obfsProtoV3, false)
+					return nPayload, o.restoreCanonicalAddr(addr), nil
+				}
+			}
 			if isValidSTUNHeader(buf, n) {
 				if nPayload, ok := o.tryOpenV3(byte(obfsModeSTUNInt), buf[:stunHeaderSize], buf[stunHeaderSize:n], scratch, p, checkQUIC); ok {
 					o.recordPeerMode(addr, obfsModeSTUNInt, obfsProtoV3, false)
@@ -862,22 +956,32 @@ func (o *ObfsPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue
 		}
 		encStart := 0
+		encSlice := buf[:n]
 		switch curMode {
 		case obfsModeSTUNInt:
+			if !isLegacyFixed {
+				if hdrEnd, stunData, ok := parseSTUNTLVData(buf, n); ok {
+					encStart = hdrEnd
+					encSlice = stunData
+					break
+				}
+			}
 			if !isValidSTUNHeader(buf, n) {
 				o.droppedProbes.Add(1)
 				continue
 			}
 			encStart = stunHeaderSize
+			encSlice = buf[encStart:n]
 		case obfsModeDTLSInt:
 			if !isValidDTLSHeader(buf, n) {
 				o.droppedProbes.Add(1)
 				continue
 			}
 			encStart = dtlsHeaderSize
+			encSlice = buf[encStart:n]
 		}
 		if !isLegacyFixed {
-			if nPayload, ok := o.tryOpenV3(byte(curMode), buf[:encStart], buf[encStart:n], scratch, p, checkQUIC); ok {
+			if nPayload, ok := o.tryOpenV3(byte(curMode), buf[:encStart], encSlice, scratch, p, checkQUIC); ok {
 				return nPayload, o.restoreCanonicalAddr(addr), nil
 			}
 			o.droppedProbes.Add(1)
