@@ -1326,6 +1326,7 @@ func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net
 func (c *SOCKS5Client) Close() {
 	c.muxMu.Lock()
 	c.closed.Store(true)
+	c.poolGen++
 	c.cancel()
 	pool := make([]*MuxClientSession, len(c.muxPool))
 	copy(pool, c.muxPool)
@@ -1351,6 +1352,7 @@ func (c *SOCKS5Client) Close() {
 // an OS network switch) without shutting down the SOCKS5Client itself.
 func (c *SOCKS5Client) ResetSessions() {
 	c.muxMu.Lock()
+	c.poolGen++
 	pool := make([]*MuxClientSession, 0, len(c.muxPool)+len(c.retired))
 	for i, s := range c.muxPool {
 		if s != nil {
@@ -1399,8 +1401,18 @@ func (c *SOCKS5Client) bestMuxLocked() *MuxClientSession {
 //   - Uses per-slot slotDialing + slotCond to prevent cold-start dial storms.
 //   - Gracefully drains unhealthy slots without killing in-flight streams.
 func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
+	return c.getOrCreateMuxContext(c.ctx)
+}
+
+func (c *SOCKS5Client) getOrCreateMuxContext(ctx context.Context) (*MuxClientSession, error) {
+	if ctx == nil {
+		ctx = c.ctx
+	}
 	if c.closed.Load() {
 		return nil, ErrMuxClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	poolSize := c.cfg.PoolSize
 	if poolSize <= 0 {
@@ -1422,6 +1434,10 @@ func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
 		if c.closed.Load() {
 			c.muxMu.Unlock()
 			return nil, ErrMuxClosed
+		}
+		if err := ctx.Err(); err != nil {
+			c.muxMu.Unlock()
+			return nil, err
 		}
 		// 1. Find an empty/closed/unhealthy slot not currently being dialed.
 		slot := -1
@@ -1446,14 +1462,23 @@ func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
 			}
 		}
 		if slot == -1 {
-			// All slots are currently dialing on a cold start; wait for one to finish.
+			// All slots are currently dialing on a cold start; wait for one to finish or ctx cancel.
 			if allDialing {
-				c.slotCond.Wait()
+				stopWait := context.AfterFunc(ctx, func() {
+					c.muxMu.Lock()
+					c.slotCond.Broadcast()
+					c.muxMu.Unlock()
+				})
+				if ctx.Err() == nil && !c.closed.Load() {
+					c.slotCond.Wait()
+				}
+				stopWait()
 			}
 			continue
 		}
 
 		// Claim this slot for dialing and release muxMu before network I/O!
+		gen := c.poolGen
 		c.slotDialing[slot] = true
 		stale := c.muxPool[slot]
 		c.muxPool[slot] = nil
@@ -1466,7 +1491,7 @@ func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
 			stale.retire()
 		}
 
-		sess, err := c.dialMuxSlot()
+		sess, err := c.dialMuxSlotContext(ctx)
 
 		c.muxMu.Lock()
 		if slot < len(c.slotDialing) {
@@ -1479,6 +1504,24 @@ func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
 				sess.close()
 			}
 			return nil, ErrMuxClosed
+		}
+		if c.poolGen != gen {
+			// ResetSessions() ran while dialing; discard stale session instead of publishing it.
+			c.slotCond.Broadcast()
+			if sess != nil {
+				c.muxMu.Unlock()
+				sess.close()
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+				c.muxMu.Lock()
+				continue
+			}
+			if cerr := ctx.Err(); cerr != nil {
+				c.muxMu.Unlock()
+				return nil, cerr
+			}
+			continue
 		}
 		if err == nil {
 			// Publish all fields and the slot before either goroutine can exit.
@@ -1505,7 +1548,11 @@ func (c *SOCKS5Client) getOrCreateMux() (*MuxClientSession, error) {
 }
 
 func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
-	remote, err := c.dialRemote()
+	return c.dialMuxSlotContext(c.ctx)
+}
+
+func (c *SOCKS5Client) dialMuxSlotContext(ctx context.Context) (*MuxClientSession, error) {
+	remote, err := c.dialRemoteContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1515,6 +1562,8 @@ func (c *SOCKS5Client) dialMuxSlot() (*MuxClientSession, error) {
 	}
 	stop := context.AfterFunc(c.ctx, func() { _ = remote.Close() })
 	defer stop()
+	stopCaller := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stopCaller()
 	keys, err := ClientHandshakeSession(remote, c.cfg.PSK, c.cfg.HandshakeTimeout, c.cfg.Now)
 	if err != nil {
 		_ = remote.Close()

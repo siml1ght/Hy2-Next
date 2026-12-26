@@ -27,9 +27,11 @@ const (
 	dgFragHdrSize           = 9 // sentinel(2) + msgID(4) + fragID(1) + fragCount(1) + reserved(1)
 	dgMaxFrags              = 64
 	dgMaxFragChunk          = 1400
-	dgFragTTL               = 250 * time.Millisecond
-	dgMaxReasmPerMux        = 128
-	dgMaxReasmBytes         = 2 << 20 // 2 MiB hard cap per mux session
+	dgFragTTL                = 100 * time.Millisecond
+	dgMaxReasmPerStream      = 16
+	dgMaxReasmBytesPerStream = 32 << 10 // 32 KiB per UDP association
+	dgMaxReasmPerMux         = 128
+	dgMaxReasmBytes          = 2 << 20 // 2 MiB hard cap per mux session
 )
 
 var (
@@ -915,6 +917,25 @@ func (m *datagramMux) handleFragment(streamID uint32, body []byte) ([]byte, bool
 	}
 	entry, exists := m.reasm[key]
 	if !exists {
+		streamEntries := 0
+		streamBytes := 0
+		for k, e := range m.reasm {
+			if k.streamID == streamID {
+				if now.Sub(e.createdAt) > dgFragTTL {
+					m.reasmBytes -= e.totalBytes
+					delete(m.reasm, k)
+					m.fragsDropped.Add(1)
+					continue
+				}
+				streamEntries++
+				streamBytes += e.totalBytes
+			}
+		}
+		if streamEntries >= dgMaxReasmPerStream || streamBytes+len(chunk) > dgMaxReasmBytesPerStream {
+			m.reasmMu.Unlock()
+			m.fragsDropped.Add(1)
+			return nil, false
+		}
 		if len(m.reasm) >= dgMaxReasmPerMux || m.reasmBytes+len(chunk) > dgMaxReasmBytes {
 			// Evict oldest incomplete entry so fresh video frames keep flowing.
 			var oldestKey fragKey

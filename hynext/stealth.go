@@ -109,11 +109,16 @@ func (r PortRange) PickAddr(addr string) string {
 
 // NewReverseDecoyHandler forwards unauthenticated TCP connections (including
 // already-sniffed replayConn bytes) to a local real HTTP decoy site (e.g. Caddy).
-// Falls back to defaultDecoyHandler if upstreamAddr is unreachable.
+// Only plain local HTTP host:port (or http://host:port) is supported; non-HTTP
+// schemes such as https:// fall back safely to defaultDecoyHandler.
 func NewReverseDecoyHandler(upstreamAddr string) func(net.Conn) {
 	addr := strings.TrimSpace(upstreamAddr)
-	addr = strings.TrimPrefix(addr, "http://")
-	addr = strings.TrimPrefix(addr, "https://")
+	if strings.Contains(addr, "://") {
+		if !strings.HasPrefix(strings.ToLower(addr), "http://") {
+			return defaultDecoyHandler
+		}
+		addr = addr[len("http://"):]
+	}
 	if addr == "" {
 		return defaultDecoyHandler
 	}

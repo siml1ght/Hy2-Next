@@ -3,11 +3,15 @@ package hynext
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+// maxAllowedRateMbps prevents uint64 overflow when converting Mbps to bytes/sec (Mbps * 125000).
+const maxAllowedRateMbps = math.MaxUint64 / 125_000
 
 // URIScheme is the canonical share link scheme for Hy2-Next profiles.
 const URIScheme = "hynext"
@@ -66,7 +70,58 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		return nil, errors.New("hynext: URI missing PSK")
 	}
 
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, errors.New("hynext: invalid share URI query syntax")
+	}
+	for k, vals := range q {
+		if len(vals) > 1 {
+			return nil, fmt.Errorf("hynext: duplicate URI query parameter %q", k)
+		}
+	}
+	getBool := func(key string, def bool) (bool, error) {
+		vals, ok := q[key]
+		if !ok {
+			return def, nil
+		}
+		v, ok := parseBoolParamStrict(vals[0])
+		if !ok {
+			return false, fmt.Errorf("hynext: invalid boolean URI parameter %s=%q", key, vals[0])
+		}
+		return v, nil
+	}
+	insecureVal, err := getBool("insecure", false)
+	if err != nil {
+		return nil, err
+	}
+	obfsVal, err := getBool("obfs", true)
+	if err != nil {
+		return nil, err
+	}
+	obfsV2Val, err := getBool("obfs_v2", false)
+	if err != nil {
+		return nil, err
+	}
+	smearVal, err := getBool("smear", true)
+	if err != nil {
+		return nil, err
+	}
+	helloVal, err := getBool("hello", true)
+	if err != nil {
+		return nil, err
+	}
+	muxVal, err := getBool("mux", true)
+	if err != nil {
+		return nil, err
+	}
+	desyncVal, err := getBool("desync", true)
+	if err != nil {
+		return nil, err
+	}
+	mimicHopVal, err := getBool("mimic_hop", true)
+	if err != nil {
+		return nil, err
+	}
 	p := &ClientProfile{
 		Name:         u.Fragment,
 		ServerAddr:   net.JoinHostPort(host, strconv.Itoa(port)),
@@ -76,16 +131,16 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 		Transport:    strings.ToLower(strings.TrimSpace(q.Get("transport"))),
 		UDPPortRange: strings.TrimSpace(q.Get("udp_range")),
 		PoolSize:     2,
-		Insecure:     parseBoolParam(q.Get("insecure"), false),
-		QUICObfs:     parseBoolParam(q.Get("obfs"), true),
-		QUICObfsPSK:  strings.TrimSpace(q.Get("obfs_psk")),
+		Insecure:     insecureVal,
+		QUICObfs:     obfsVal,
+		QUICObfsPSK:  q.Get("obfs_psk"),
 		QUICObfsMode: strings.ToLower(strings.TrimSpace(q.Get("obfs_mode"))),
-		QUICObfsV2:   parseBoolParam(q.Get("obfs_v2"), false),
-		BurstSmear:   parseBoolParam(q.Get("smear"), true),
-		SendHello:    parseBoolParam(q.Get("hello"), true),
-		Mux:          parseBoolParam(q.Get("mux"), true),
-		TLSDesync:    parseBoolParam(q.Get("desync"), true),
-		MimicHop:     parseBoolParam(q.Get("mimic_hop"), true),
+		QUICObfsV2:   obfsV2Val,
+		BurstSmear:   smearVal,
+		SendHello:    helloVal,
+		Mux:          muxVal,
+		TLSDesync:    desyncVal,
+		MimicHop:     mimicHopVal,
 		MimicHopSet:  q.Has("mimic_hop"),
 		MaxRateMbps:  180,
 	}
@@ -99,7 +154,7 @@ func ParseShareURI(raw string) (*ClientProfile, error) {
 	}
 	if rawRate := strings.TrimSpace(q.Get("max_rate")); rawRate != "" {
 		r, err := strconv.Atoi(rawRate)
-		if err != nil || r <= 0 {
+		if err != nil || r <= 0 || uint64(r) > maxAllowedRateMbps {
 			return nil, fmt.Errorf("hynext: invalid URI max_rate %q", rawRate)
 		}
 		p.MaxRateMbps = r
@@ -191,7 +246,7 @@ func (p *ClientProfile) Validate() error {
 	if p.PoolSize != 0 && (p.PoolSize < 1 || p.PoolSize > 8) {
 		return fmt.Errorf("hynext: URI pool %d out of range [1, 8]", p.PoolSize)
 	}
-	if p.MaxRateMbps < 0 {
+	if p.MaxRateMbps < 0 || uint64(p.MaxRateMbps) > maxAllowedRateMbps {
 		return fmt.Errorf("hynext: invalid URI max_rate %d", p.MaxRateMbps)
 	}
 	if p.UDPPortRange != "" {
@@ -275,13 +330,13 @@ func (p *ClientProfile) FormatShareURI() (string, error) {
 	return u.String(), nil
 }
 
-func parseBoolParam(raw string, def bool) bool {
+func parseBoolParamStrict(raw string) (bool, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
-		return true
+		return true, true
 	case "0", "false", "no", "off":
-		return false
+		return false, true
 	default:
-		return def
+		return false, false
 	}
 }

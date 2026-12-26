@@ -60,7 +60,7 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	if o.client.cfg.Mux {
 		var lastErr error
 		for range 2 {
-			sess, err := o.client.getOrCreateMux()
+			sess, err := o.client.getOrCreateMuxContext(ctx)
 			if err != nil {
 				lastErr = err
 				break
@@ -106,58 +106,58 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	}
 
 	// Non-mux single-connection mode.
-	remote, err := o.client.dialRemote()
+	remote, err := o.client.dialRemoteContext(ctx)
 	if err != nil {
 		return nil, err
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = remote.Close() })
 	keys, err := ClientHandshakeSession(remote, o.client.cfg.PSK, o.client.cfg.HandshakeTimeout, o.client.cfg.Now)
 	if err != nil {
+		stopCancel()
 		_ = remote.Close()
 		return nil, err
 	}
 	ac, err := NewAEADFrameConn(remote, o.client.cfg.Profile, keys, false, o.client.cfg.IOTimeout)
 	if err != nil {
+		stopCancel()
 		_ = remote.Close()
 		return nil, err
 	}
 	attachHopper(ac, o.client.cfg.HopProfiles, o.client.cfg.HopDuration, o.client.cfg.HopBytes)
 	ac.SetAdaptive(true)
 	if o.client.cfg.SendHello {
-		if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ProtocolVersion, DefaultCaps)); err != nil {
+		if _, _, herr := negotiateClientHello(ac, remote, o.client.cfg.HandshakeTimeout); herr != nil {
+			stopCancel()
 			_ = remote.Close()
-			return nil, err
-		}
-		hft, hpayload, _, herr := ac.readFrameWithTimeout(o.client.cfg.HandshakeTimeout)
-		if herr != nil || hft != FrameTypeHello {
-			_ = remote.Close()
-			return nil, ErrHandshakeFailed
-		}
-		_, caps, derr := DecodeHello(hpayload)
-		if derr != nil {
-			_ = remote.Close()
-			return nil, derr
-		}
-		if caps&CapTLSBind != 0 {
-			if err := applyMandatoryTLSBinding(ac, remote); err != nil {
-				_ = remote.Close()
-				return nil, err
-			}
+			return nil, herr
 		}
 	}
 	if err := ac.WriteControlFrame(FrameTypeConnect, []byte(address)); err != nil {
+		stopCancel()
 		_ = remote.Close()
 		return nil, err
 	}
 	ft, _, _, err := ac.readFrameWithTimeout(o.client.cfg.HandshakeTimeout)
 	if err != nil || ft != FrameTypeConnectOK {
+		stopCancel()
 		_ = remote.Close()
 		if err != nil {
 			return nil, err
 		}
 		return nil, ErrStreamReset
 	}
+	stopCancel()
+	if err := ctx.Err(); err != nil {
+		_ = remote.Close()
+		return nil, err
+	}
 	appConn, relayConn := halfClosePipe()
 	go func() {
+		stopOwner := context.AfterFunc(o.client.ctx, func() {
+			_ = ac.Close()
+			_ = relayConn.Close()
+		})
+		defer stopOwner()
 		defer relayConn.Close()
 		defer ac.Close()
 		relayBidirectional(relayConn, ac, o.client.cfg.IOTimeout)
@@ -203,7 +203,7 @@ func (o *Outbound) ListenPacket(ctx context.Context, network, address string) (n
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sess, err := o.client.getOrCreateMux()
+	sess, err := o.client.getOrCreateMuxContext(ctx)
 	if err != nil {
 		return nil, err
 	}

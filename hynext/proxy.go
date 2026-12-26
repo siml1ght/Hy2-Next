@@ -603,6 +603,7 @@ type SOCKS5Client struct {
 	retryAfter  time.Time
 	slotDialing []bool
 	slotCond    *sync.Cond
+	poolGen     uint64
 	poolNext    atomic.Uint64
 }
 
@@ -645,8 +646,17 @@ func NewSOCKS5Client(cfg SOCKS5ClientConfig) (*SOCKS5Client, error) {
 }
 
 func (c *SOCKS5Client) dialRemote() (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.HandshakeTimeout)
+	return c.dialRemoteContext(c.ctx)
+}
+
+func (c *SOCKS5Client) dialRemoteContext(parent context.Context) (net.Conn, error) {
+	if parent == nil {
+		parent = c.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, c.cfg.HandshakeTimeout)
 	defer cancel()
+	stopOwner := context.AfterFunc(c.ctx, cancel)
+	defer stopOwner()
 	if c.cfg.DialRemoteContext != nil {
 		return c.cfg.DialRemoteContext(ctx, c.cfg.ServerAddr)
 	}
@@ -654,6 +664,26 @@ func (c *SOCKS5Client) dialRemote() (net.Conn, error) {
 		return c.cfg.DialRemote(c.cfg.ServerAddr, c.cfg.HandshakeTimeout)
 	}
 	return (&net.Dialer{}).DialContext(ctx, "tcp", c.cfg.ServerAddr)
+}
+
+func negotiateClientHello(ac *AEADFrameConn, remote net.Conn, hsTimeout time.Duration) (uint16, uint32, error) {
+	if err := ac.WriteControlFrame(FrameTypeHello, EncodeHello(ProtocolVersion, DefaultCaps)); err != nil {
+		return 0, 0, err
+	}
+	ft, payload, _, err := ac.readFrameWithTimeout(hsTimeout)
+	if err != nil || ft != FrameTypeHello {
+		return 0, 0, ErrHandshakeFailed
+	}
+	v, caps, herr := DecodeHello(payload)
+	if herr != nil {
+		return 0, 0, herr
+	}
+	if caps&CapTLSBind != 0 {
+		if err := applyMandatoryTLSBinding(ac, remote); err != nil {
+			return 0, 0, err
+		}
+	}
+	return v, caps, nil
 }
 
 // Serve accepts local SOCKS5 connections until ln is closed.
@@ -747,6 +777,13 @@ func (c *SOCKS5Client) HandleConn(local net.Conn) {
 	}
 	attachHopper(ac, c.cfg.HopProfiles, c.cfg.HopDuration, c.cfg.HopBytes)
 	ac.SetAdaptive(true)
+	if c.cfg.SendHello {
+		if _, _, herr := negotiateClientHello(ac, remote, c.cfg.HandshakeTimeout); herr != nil {
+			log.Printf("hynext-client: hello %s for %s failed: %v", c.cfg.ServerAddr, target, herr)
+			_, _ = local.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+	}
 	if err := ac.WriteControlFrame(FrameTypeConnect, []byte(target)); err != nil {
 		log.Printf("hynext-client: send CONNECT %s failed: %v", target, err)
 		_, _ = local.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -870,7 +907,13 @@ func (c *SOCKS5Client) handleUDPAssociate(local net.Conn, requestedAddr string) 
 				} else {
 					attachHopper(ac, c.cfg.HopProfiles, c.cfg.HopDuration, c.cfg.HopBytes)
 					ac.SetAdaptive(true)
-					if werr := ac.WriteControlFrame(FrameTypeConnect, []byte(udpAssocTarget)); werr != nil {
+					if c.cfg.SendHello {
+						if _, _, herr := negotiateClientHello(ac, remote, c.cfg.HandshakeTimeout); herr != nil {
+							relayErr = herr
+						}
+					}
+					if relayErr != nil {
+					} else if werr := ac.WriteControlFrame(FrameTypeConnect, []byte(udpAssocTarget)); werr != nil {
 						relayErr = werr
 					} else if ft, _, _, rerr := ac.readFrameWithTimeout(c.cfg.HandshakeTimeout); rerr != nil || ft != FrameTypeConnectOK {
 						relayErr = errors.New("hynext: UDP ASSOCIATE rejected")

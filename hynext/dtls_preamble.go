@@ -120,7 +120,7 @@ func buildDTLSClientHello(macFn func(label string, parts ...[]byte) [16]byte) ([
 		return nil, clientRand, err
 	}
 	// RFC 7685 padding keeps ClientHello strictly larger (167..223 B) than the
-	// 156 B server flight (amplification factor < 1.0x) with randomized lengths.
+	// 164 B server flight (amplification factor < 1.0x) with randomized lengths.
 	padN := cryptoRandInt(40, 96)
 	extsLen := len(dtlsClientHelloCoreExts) + 4 + padN
 	// version(2) + random(32) + sid(1) + cookie(1) + csLen(2) + cs(8) + comp(2) + extsLen(2) + exts
@@ -341,7 +341,7 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 	stopCancel := context.AfterFunc(hsCtx, func() {
 		dlMu.Lock()
 		if !done {
-			_ = o.PacketConn.SetReadDeadline(time.Now())
+			_ = o.PacketConn.SetDeadline(time.Now())
 		}
 		dlMu.Unlock()
 	})
@@ -351,29 +351,47 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 		dlMu.Unlock()
 		stopCancel()
 		dlMu.Lock()
-		_ = o.PacketConn.SetReadDeadline(time.Time{})
+		_ = o.PacketConn.SetDeadline(time.Time{})
 		dlMu.Unlock()
 	}()
 
 	target := o.hopWriteAddr(remoteAddr)
 	buf := make([]byte, 2048)
-	for attempt := 0; attempt < 2; attempt++ {
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if hsCtx.Err() != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return errors.New("hynext: dtls preamble handshake timed out")
 		}
+		attemptDL := time.Now().Add(dtlsAttemptTimeout)
+		if attempt == maxAttempts-1 {
+			if dl, ok := hsCtx.Deadline(); ok {
+				attemptDL = dl
+			}
+		} else if dl, ok := hsCtx.Deadline(); ok && dl.Before(attemptDL) {
+			attemptDL = dl
+		}
 		chPkt, clientRand, err := buildDTLSClientHello(o.computeMAC16)
 		if err != nil {
 			return err
 		}
-		if _, err := o.PacketConn.WriteTo(chPkt, target); err != nil {
-			return err
+		dlMu.Lock()
+		if hsCtx.Err() != nil {
+			dlMu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("hynext: dtls preamble handshake timed out")
 		}
-		attemptDL := time.Now().Add(dtlsAttemptTimeout)
-		if dl, ok := hsCtx.Deadline(); ok && dl.Before(attemptDL) {
-			attemptDL = dl
+		_ = o.PacketConn.SetDeadline(attemptDL)
+		dlMu.Unlock()
+		if _, err := o.PacketConn.WriteTo(chPkt, target); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
 		for {
 			dlMu.Lock()
@@ -384,7 +402,7 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 				}
 				return errors.New("hynext: dtls preamble handshake timed out")
 			}
-			_ = o.PacketConn.SetReadDeadline(attemptDL)
+			_ = o.PacketConn.SetDeadline(attemptDL)
 			dlMu.Unlock()
 			n, from, rerr := o.PacketConn.ReadFrom(buf)
 			if rerr != nil {
@@ -404,7 +422,20 @@ func (o *ObfsPacketConn) PerformDTLSHandshake(ctx context.Context, remoteAddr ne
 				if ferr != nil {
 					return ferr
 				}
+				dlMu.Lock()
+				if hsCtx.Err() != nil {
+					dlMu.Unlock()
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return errors.New("hynext: dtls preamble handshake timed out")
+				}
+				_ = o.PacketConn.SetWriteDeadline(attemptDL)
+				dlMu.Unlock()
 				if _, werr := o.PacketConn.WriteTo(finPkt, target); werr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					return werr
 				}
 				// Next Application Data record starts cleanly at epoch=1, seq=1.

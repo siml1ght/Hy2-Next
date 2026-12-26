@@ -409,9 +409,26 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 		}()
 	}
 
-	// inbound UDP -> drop-oldest ring -> QUIC DATAGRAM (with stream fallback for oversized packets)
+	// inbound UDP -> drop-oldest ring -> QUIC DATAGRAM (with decoupled ordered-stream writer)
 	inRing := newUDPRingQueue(defaultUDPRingCap)
-	wg.Add(1)
+	streamOut := make(chan []byte, 32)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		for {
+			select {
+			case <-assocCtx.Done():
+				return
+			case frame := <-streamOut:
+				_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+				if _, err := writeFullUDPFrame(stream, frame); err != nil {
+					return
+				}
+				touch()
+			}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		defer cancel()
@@ -427,11 +444,13 @@ func (s *ProxyServer) serveUDPAssocWithDG(ctx context.Context, stream net.Conn, 
 					continue
 				}
 			}
-			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := writeFullUDPFrame(stream, frame); err != nil {
+			select {
+			case streamOut <- frame:
+			case <-assocCtx.Done():
 				return
+			default:
+				// Drop oversized fallback frame rather than stalling interactive DATAGRAM traffic.
 			}
-			touch()
 		}
 	}()
 
@@ -527,9 +546,26 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 		}
 	}()
 
-	// local UDP -> drop-oldest ring -> QUIC DATAGRAM (with stream fallback for oversized packets)
+	// local UDP -> drop-oldest ring -> QUIC DATAGRAM (with decoupled ordered-stream writer)
 	outRing := newUDPRingQueue(defaultUDPRingCap)
-	wg.Add(1)
+	streamOut := make(chan []byte, 32)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		for {
+			select {
+			case <-assocCtx.Done():
+				return
+			case frame := <-streamOut:
+				_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
+				if _, err := writeFullUDPFrame(stream, frame); err != nil {
+					return
+				}
+				touch()
+			}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		defer cancel()
@@ -545,11 +581,13 @@ func runClientUDPAssocWithDG(ctx context.Context, ctrlTCP net.Conn, localUDP net
 					continue
 				}
 			}
-			_ = stream.SetWriteDeadline(time.Now().Add(ioTimeout))
-			if _, err := writeFullUDPFrame(stream, frame); err != nil {
+			select {
+			case streamOut <- frame:
+			case <-assocCtx.Done():
 				return
+			default:
+				// Drop oversized fallback frame rather than stalling interactive DATAGRAM traffic.
 			}
-			touch()
 		}
 	}()
 

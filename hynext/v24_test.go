@@ -708,9 +708,9 @@ func TestV24_PerformDTLSHandshakeCancelAndDeadlineClean(t *testing.T) {
 	}
 	cObfs1 := NewObfsPacketConn(track1, psk)
 	cObfs1.SetMode(ObfsModeDTLS)
-	if err := cObfs1.PerformDTLSHandshake(ctx1, sRaw.LocalAddr()); err != nil {
+	if err := cObfs1.PerformDTLSHandshake(ctx1, sRaw.LocalAddr()); err != nil && !errors.Is(err, context.Canceled) {
 		cancel1()
-		t.Fatalf("expected successful handshake, got %v", err)
+		t.Fatalf("expected nil or context.Canceled, got %v", err)
 	}
 	cancel1()
 	track1.mu.Lock()

@@ -85,7 +85,20 @@ func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Conte
 		return nil, err
 	}
 
-	var rawConn net.Conn
+	conn, err := dialUTLSOnce(dialCtx, dialTCP, addr, serverName, insecure, helloID, desync, timeout, true)
+	if err != nil && dialCtx.Err() == nil && strings.Contains(err.Error(), "HelloRetryRequest") && strings.Contains(err.Error(), "PSK") {
+		// Upstream uTLS cannot reprocess a cached PSK ticket after HelloRetryRequest;
+		// retry once without the session cache inside the original dial budget.
+		return dialUTLSOnce(dialCtx, dialTCP, addr, serverName, insecure, helloID, desync, timeout, false)
+	}
+	return conn, err
+}
+
+func dialUTLSOnce(dialCtx context.Context, dialTCP func(context.Context, string) (net.Conn, error), addr, serverName string, insecure bool, helloID utls.ClientHelloID, desync PacketDesync, timeout time.Duration, useCache bool) (net.Conn, error) {
+	var (
+		rawConn net.Conn
+		err     error
+	)
 	if dialTCP != nil {
 		rawConn, err = dialTCP(dialCtx, addr)
 	} else {
@@ -97,7 +110,11 @@ func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Conte
 	}
 	stopCancel := context.AfterFunc(dialCtx, func() { _ = rawConn.Close() })
 	defer stopCancel()
-	_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	}
 
 	tlsTarget := rawConn
 	if desync != nil {
@@ -126,11 +143,16 @@ func DialUTLS13WithDialerContext(ctx context.Context, dialTCP func(context.Conte
 		spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true})
 	}
 
+	var cache utls.ClientSessionCache
+	if useCache {
+		cache = defaultUTLSClientSessionCache
+	}
 	uCfg := &utls.Config{
 		ServerName:                         serverName,
 		InsecureSkipVerify:                 insecure,
 		MinVersion:                         utls.VersionTLS13,
-		ClientSessionCache:                 defaultUTLSClientSessionCache,
+		ClientSessionCache:                 cache,
+		SessionTicketsDisabled:             !useCache,
 		OmitEmptyPsk:                       true,
 		PreferSkipResumptionOnNilExtension: true,
 	}
