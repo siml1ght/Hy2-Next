@@ -30,7 +30,7 @@ func main() {
 	quicObfsMode := flag.String("quic-obfs-mode", "raw", "UDP obfs framing mode: raw, stun, or dtls (must match server)")
 	quicObfsV2 := flag.Bool("quic-obfs-v2", false, "Use legacy unauthenticated v2 UDP obfs framing for older servers")
 	quicBurstShaping := flag.Bool("quic-burst-shaping", false, "Enable RegulaTor-inspired micro-burst pacing on UDP/QUIC obfuscated writes")
-	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
+	maxRateMbps := flag.Uint64("max-rate-mbps", 0, "AdaptiveHumanCC safety ceiling in Mbps (0 = adaptive, 2000 Mbps runaway guard)")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")
 	mimicHop := flag.String("mimic-hop", "", "Optional comma-separated .mimic JSON profiles for live ProfileHopper rotation")
@@ -42,6 +42,7 @@ func main() {
 	useTLS := flag.Bool("tls", true, "Wrap TCP transport in TLS 1.3 (recommended against DPI)")
 	useMux := flag.Bool("mux", true, "Multiplex SOCKS5 streams over persistent tunnel(s)")
 	poolSize := flag.Int("pool", 2, "Number of parallel mux tunnels (EWMA throughput preference, round-robin on ties, 1..8)")
+	probeEcho := flag.String("probe-echo", "", "Enable degradation failover in auto mux mode; own TCP echo target host:port reached through the proxy (32 KiB per probe)")
 	tlsSNI := flag.String("tls-sni", "example.com", "TLS ServerName (SNI) to send in ClientHello")
 	tlsFP := flag.String("tls-fp", "auto", "TLS ClientHello fingerprint: auto (OS-matched), chrome, firefox, or go")
 	tlsDesync := flag.Bool("tls-desync", true, "Split initial TLS ClientHello across TCP writes against DPI")
@@ -289,6 +290,7 @@ func main() {
 		IOTimeout:        *ioTimeout,
 		Mux:               *useMux,
 		PoolSize:          *poolSize,
+		ProbeEchoAddr:    *probeEcho,
 		DialRemoteContext: dialRemoteCtx,
 	})
 	if err != nil {

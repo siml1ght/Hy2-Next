@@ -16,9 +16,11 @@ const (
 	maxAdaptiveCwndBytes   = congestion.ByteCount(16 * 1024 * 1024)
 	bytesPerMbps           = uint64(1_000_000 / 8) // decimal Mbps (125,000 B/s)
 	defaultMinRateBps      = 4 * bytesPerMbps      // 4 Mbps floor
-	defaultMaxRateBps      = 180 * bytesPerMbps    // 180 Mbps stable ceiling
+	defaultMaxRateBps      = 2000 * bytesPerMbps   // 2 Gbps runaway guard (real ceiling is measured BDP/delay)
 	pacerMaxBurstPackets   = 16
+	delayMaxBurstPackets   = 512
 	minRTTWindow           = 45 * time.Second
+	btlBwWindowSec         = 10
 	queueDelayAbsThreshold = 25 * time.Millisecond
 	queueDelayRelFactor    = 1.35
 	delayRouteShiftWindows = 5
@@ -39,6 +41,11 @@ type rttMinimum struct {
 	rtt time.Duration
 }
 
+type bwSample struct {
+	at  monotime.Time
+	bps uint64
+}
+
 func mbpsToBytesPerSec(mbps uint64) uint64 {
 	const maxMbps = ^uint64(0) / bytesPerMbps
 	if mbps > maxMbps {
@@ -48,7 +55,7 @@ func mbpsToBytesPerSec(mbps uint64) uint64 {
 }
 
 // SetDefaultMaxRateMbps sets the process-wide AdaptiveHumanCC max rate ceiling
-// in decimal Mbps (0 resets to the built-in 180 Mbps default). Race-free.
+// in decimal Mbps (0 resets to the built-in 2000 Mbps runaway guard). Race-free.
 func SetDefaultMaxRateMbps(mbps uint64) {
 	if mbps == 0 {
 		configuredMaxRateBps.Store(0)
@@ -90,6 +97,9 @@ type AdaptiveHumanCC struct {
 	minRTTUpdatedAt    monotime.Time
 	delayBased         bool
 	rttWindow          [minRTTWindow/time.Second + 1]rttMinimum
+	btlBw              uint64
+	btlBwUpdatedAt     monotime.Time
+	btlBwWindow        [btlBwWindowSec + 1]bwSample
 	delayLastRate      uint64
 	delayRateDrops     int
 	delayMaxRTTSeen    time.Duration
@@ -169,10 +179,10 @@ func (c *AdaptiveHumanCC) maxBurstLocked() float64 {
 	if !c.delayBased {
 		return burst
 	}
-	// 180 Mbps needs 22,500 bytes per 1 ms tick, more than 16 datagrams.
-	// Allow one late tick plus the fractional packet carried into the next.
+	// Scale pacer headroom dynamically with targetRateBps so coarse 1-2 ms OS
+	// timers do not artificially cap gigabit links (capped at 512 datagrams).
 	twoTicks := float64(c.targetRateBps) * (2 * congestion.MinPacingDelay).Seconds()
-	return max(burst, min(twoTicks+float64(c.maxDatagramSize), float64(64*c.maxDatagramSize)))
+	return max(burst, min(twoTicks+float64(c.maxDatagramSize), float64(delayMaxBurstPackets*c.maxDatagramSize)))
 }
 
 func (c *AdaptiveHumanCC) refillBudgetLocked(now monotime.Time) {
@@ -301,6 +311,40 @@ func (c *AdaptiveHumanCC) delayCwndLocked(queued bool) congestion.ByteCount {
 	return max(c.minCwnd, congestion.ByteCount(bdp))
 }
 
+func (c *AdaptiveHumanCC) updateBtlBwLocked(bps uint64, now monotime.Time) {
+	if bps == 0 {
+		return
+	}
+	window := time.Duration(btlBwWindowSec) * time.Second
+	sec := uint64(now.Sub(0) / time.Second)
+	b := &c.btlBwWindow[sec%uint64(len(c.btlBwWindow))]
+	if b.bps == 0 || uint64(b.at.Sub(0)/time.Second) != sec || bps >= b.bps {
+		*b = bwSample{now, bps}
+	}
+	if c.btlBw == 0 || bps >= c.btlBw {
+		c.btlBw = bps
+		c.btlBwUpdatedAt = now
+		return
+	}
+	if now.Sub(c.btlBwUpdatedAt) >= window {
+		c.btlBw = bps
+		c.btlBwUpdatedAt = now
+		for i := range c.btlBwWindow {
+			m := c.btlBwWindow[i]
+			if m.bps > c.btlBw && now.Sub(m.at) < window {
+				c.btlBw, c.btlBwUpdatedAt = m.bps, m.at
+			}
+		}
+	}
+}
+
+// BtlBwBps returns the currently tracked windowed maximum delivery rate in B/s.
+func (c *AdaptiveHumanCC) BtlBwBps() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.btlBw
+}
+
 // MinRTT returns the currently tracked baseline minimum RTT.
 func (c *AdaptiveHumanCC) MinRTT() time.Duration {
 	c.mu.Lock()
@@ -335,6 +379,9 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 	lossRatio := 0.0
 	if total > 0 {
 		lossRatio = float64(c.lostBytes) / float64(total)
+	}
+	if c.delayBased && lossRatio < 0.02 && measuredBps > 0 {
+		c.updateBtlBwLocked(measuredBps, now)
 	}
 
 	if !c.delayBased {
@@ -395,7 +442,11 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 		backedOff := uint64(float64(c.targetRateBps) * 0.90)
 		// Under low loss, avoid collapsing far below actually delivered goodput.
 		if lossRatio < 0.02 && measuredBps > 0 {
-			delayFloor := max(c.minRateBps, uint64(float64(measuredBps)*0.80))
+			ref := measuredBps
+			if c.delayBased && c.btlBw > 0 && c.btlBw < ref {
+				ref = c.btlBw
+			}
+			delayFloor := max(c.minRateBps, uint64(float64(ref)*0.80))
 			if backedOff < delayFloor {
 				backedOff = delayFloor
 			}
@@ -412,9 +463,15 @@ func (c *AdaptiveHumanCC) recomputeRateLocked(rtt time.Duration, now monotime.Ti
 		c.delayMinRTTSeen = 0
 		if c.delayBased {
 			// Only round down the fractional byte in the delivery target.
+			// When the path keeps delivering cleanly with flat delay, probe
+			// upward naturally without hitting a low static ceiling.
 			expected := float64(c.targetRateBps) * elapsed.Seconds()
 			if lossRatio < 0.05 && c.ackedBytes > 0 && float64(c.ackedBytes)+1 > expected {
-				c.targetRateBps = uint64(float64(c.targetRateBps) * 1.12)
+				mult := 1.12
+				if c.slowStart {
+					mult = 1.25
+				}
+				c.targetRateBps = uint64(float64(c.targetRateBps) * mult)
 			}
 		} else if measuredBps > c.targetRateBps {
 			c.targetRateBps = uint64(float64(c.targetRateBps)*0.5 + float64(measuredBps)*0.5)

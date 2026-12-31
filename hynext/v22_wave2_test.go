@@ -16,9 +16,13 @@ import (
 func TestWave2_AdaptiveCCDecimalMbps(t *testing.T) {
 	defer SetDefaultMaxRateMbps(0)
 
-	if got := DefaultMaxRateMbps(); got != 180 {
-		t.Fatalf("default DefaultMaxRateMbps = %d, want 180", got)
+	if got := DefaultMaxRateMbps(); got != 2000 {
+		t.Fatalf("default DefaultMaxRateMbps = %d, want 2000", got)
 	}
+	if got := NewAdaptiveHumanCC(0, 0).maxRateBps; got != 250_000_000 {
+		t.Fatalf("adaptive guard = %d, want 250000000 decimal B/s", got)
+	}
+	SetDefaultMaxRateMbps(180)
 	cc := NewAdaptiveHumanCC(0, 0)
 	if cc.maxRateBps != 22_500_000 {
 		t.Fatalf("180 Mbps maxRateBps = %d, want 22500000 decimal B/s", cc.maxRateBps)

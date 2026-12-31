@@ -40,6 +40,57 @@ func TestAdaptiveHumanCCLossTolerantAndWave(t *testing.T) {
 	var _ congestion.CongestionControl = cc
 }
 
+func TestAdaptiveHumanCCDefaultCeilingAndBurst(t *testing.T) {
+	SetDefaultMaxRateMbps(0)
+	if got := DefaultMaxRateMbps(); got != 2000 {
+		t.Fatalf("DefaultMaxRateMbps() = %d, want 2000", got)
+	}
+	cc := NewAdaptiveHumanCC(500*bytesPerMbps, 0)
+	if cc.maxRateBps != 2000*bytesPerMbps {
+		t.Fatalf("maxRateBps = %d, want %d", cc.maxRateBps, 2000*bytesPerMbps)
+	}
+	cc.mu.Lock()
+	burst := cc.maxBurstLocked()
+	cc.mu.Unlock()
+	minWanted := float64(500*bytesPerMbps)*(2*congestion.MinPacingDelay).Seconds() + float64(cc.maxDatagramSize)
+	maxWanted := float64(cc.maxDatagramSize * delayMaxBurstPackets)
+	if burst < minWanted || burst > maxWanted {
+		t.Fatalf("maxBurstLocked() = %.0f, want in [%.0f, %.0f]", burst, minWanted, maxWanted)
+	}
+}
+
+func TestAdaptiveHumanCCAutoScalesBeyond500Mbps(t *testing.T) {
+	SetDefaultMaxRateMbps(0)
+	cc := NewAdaptiveHumanCC(0, 0)
+	now := cc.windowStart
+	// Simulate 30 clean 260 ms windows where the link delivers everything we pace.
+	for i := 0; i < 30; i++ {
+		now = now.Add(260 * time.Millisecond)
+		cc.mu.Lock()
+		deliver := uint64(float64(cc.targetRateBps) * 0.27)
+		cc.ackedBytes += deliver
+		cc.recomputeRateLocked(20*time.Millisecond, now)
+		cc.mu.Unlock()
+	}
+	if got := cc.SendRateBps() / bytesPerMbps; got < 600 {
+		t.Fatalf("expected adaptive ramp past 500 Mbps on clean link, got %d Mbps", got)
+	}
+	if got := cc.BtlBwBps() / bytesPerMbps; got < 500 {
+		t.Fatalf("expected btlBw >= 500 Mbps, got %d Mbps", got)
+	}
+	// Now simulate queueing delay spike (20 ms -> 40 ms): rate must back off cleanly.
+	before := cc.targetRateBps
+	now = now.Add(260 * time.Millisecond)
+	cc.mu.Lock()
+	cc.ackedBytes += uint64(float64(cc.targetRateBps) * 0.20)
+	cc.recomputeRateLocked(40*time.Millisecond, now)
+	after := cc.targetRateBps
+	cc.mu.Unlock()
+	if after >= before {
+		t.Fatalf("expected backoff on queue delay spike: before=%d after=%d", before, after)
+	}
+}
+
 func TestMultiQUICPoolDistributesAcrossTunnels(t *testing.T) {
 	psk := []byte("multipool-psk-000111222333")
 	profile := DefaultMimicProfile()

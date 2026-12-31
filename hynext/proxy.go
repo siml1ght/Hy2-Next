@@ -586,6 +586,9 @@ type SOCKS5ClientConfig struct {
 	Mux bool
 	// PoolSize sets the number of parallel mux tunnels (round-robin). Defaults to 1.
 	PoolSize int
+	// ProbeEchoAddr enables degradation failover with a caller-provided TCP
+	// echo target, reached through the proxy. Empty keeps Wave A behavior.
+	ProbeEchoAddr string
 	// DialRemote optionally overrides dialing ServerAddr (e.g. to wrap in TLS 1.3).
 	DialRemote func(addr string, timeout time.Duration) (net.Conn, error)
 	// DialRemoteContext takes precedence and is canceled by Close.
@@ -611,6 +614,7 @@ type SOCKS5Client struct {
 	slotDialing []bool
 	slotCond    *sync.Cond
 	poolGen     uint64
+	supervisor  TransportSupervisor
 	poolNext    atomic.Uint64
 	probeTimer  *time.Timer // protected by muxMu, as are probeCancel and probeDone
 	probeCancel context.CancelFunc
@@ -619,6 +623,9 @@ type SOCKS5Client struct {
 
 // NewSOCKS5Client constructs a local SOCKS5 client.
 func NewSOCKS5Client(cfg SOCKS5ClientConfig) (*SOCKS5Client, error) {
+	if cfg.ProbeEchoAddr != "" && validateTarget(cfg.ProbeEchoAddr) != nil {
+		return nil, errors.New("hynext: invalid probe echo host:port")
+	}
 	if cfg.ServerAddr == "" {
 		return nil, errors.New("hynext: empty server address")
 	}

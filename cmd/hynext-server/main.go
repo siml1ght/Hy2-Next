@@ -28,7 +28,7 @@ func main() {
 	quicObfsStrictV3 := flag.Bool("quic-obfs-strict-v3", false, "Reject unauthenticated legacy v2 UDP obfs packets in auto mode (v0.24+ clients only)")
 	quicBurstShaping := flag.Bool("quic-burst-shaping", false, "Enable RegulaTor-inspired micro-burst pacing on UDP/QUIC obfuscated writes")
 	blockPrivate := flag.Bool("block-private-targets", false, "Reject TCP/UDP proxy targets resolving to loopback, private, link-local, or reserved IPs (SSRF protection)")
-	maxRateMbps := flag.Uint64("max-rate-mbps", 180, "AdaptiveHumanCC max rate ceiling in Mbps")
+	maxRateMbps := flag.Uint64("max-rate-mbps", 0, "AdaptiveHumanCC safety ceiling in Mbps (0 = adaptive, 2000 Mbps runaway guard)")
 	pskFlag := flag.String("psk", "", "Pre-shared key (or set HYNEXT_PSK env var)")
 	usersFile := flag.String("users-file", "", "Optional JSON file mapping userID -> PSK for multi-user auth")
 	mimicPath := flag.String("mimic", "", "Optional path to .mimic JSON profile")

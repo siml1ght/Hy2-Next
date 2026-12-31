@@ -93,6 +93,7 @@ func ClientQUICTLSConfig(serverName string, insecure bool) *tls.Config {
 
 // quicStreamConn adapts a *quic.Stream and owning *quic.Conn into net.Conn.
 type quicStreamConn struct {
+	cc       *AdaptiveHumanCC
 	stream   *quic.Stream
 	conn     *quic.Conn
 	closeAll bool
@@ -488,7 +489,8 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 	if opts.MaxRateMbps > 0 {
 		maxRateBps = mbpsToBytesPerSec(opts.MaxRateMbps)
 	}
-	conn.SetCongestionControl(NewAdaptiveHumanCC(0, maxRateBps))
+	cc := NewAdaptiveHumanCC(0, maxRateBps)
+	conn.SetCongestionControl(cc)
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = conn.CloseWithError(0, "")
@@ -497,7 +499,7 @@ func DialQUICWithOptions(parent context.Context, opts QUICDialOptions) (net.Conn
 		}
 		return nil, fmt.Errorf("hynext: quic open stream: %w", err)
 	}
-	return &quicStreamConn{stream: stream, conn: conn, closeAll: true, onClose: onClose}, nil
+	return &quicStreamConn{stream: stream, conn: conn, cc: cc, closeAll: true, onClose: onClose}, nil
 }
 
 // DialQUICWithPortHopContext is DialQUICWithObfsContext with optional transparent

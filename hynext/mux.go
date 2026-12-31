@@ -70,6 +70,7 @@ func decodeStreamFrame(payload []byte) (uint32, []byte, error) {
 
 // muxStream represents one logical TCP stream over a shared AEADFrameConn.
 type muxStream struct {
+	metrics      *streamMetrics
 	id           uint32
 	isUDP        bool
 	recvCh       chan []byte
@@ -387,6 +388,9 @@ func enqueueStreamData(st *muxStream, data []byte) bool {
 	if !st.fin && st.queued+len(data) <= maxStreamQueueBytes && len(st.recvCh) < cap(st.recvCh) {
 		if st.budget == nil || st.budget.used.Add(int64(len(data))) <= st.budget.limit {
 			st.queued += len(data)
+			if st.metrics != nil {
+				st.metrics.enqueue(len(data))
+			}
 			st.recvCh <- data
 			st.mu.Unlock()
 			return true
@@ -404,6 +408,9 @@ func (s *muxStream) releaseBytes(n int) {
 		n = s.queued
 	}
 	s.queued -= n
+	if s.metrics != nil {
+		s.metrics.queued.Add(-int64(n))
+	}
 	if s.budget != nil {
 		s.budget.used.Add(-int64(n))
 	}
@@ -483,7 +490,17 @@ func (s *muxStream) relay(ac *AEADFrameConn, local net.Conn, timeout time.Durati
 			if n > 0 {
 				s.touch()
 				abortedFn := func() bool { return s.aborted.Load() || s.transportGone.Load() }
-				if e := writeStreamDataSmear(ac, s.id, buf[:n], s.burstSmear, &s.sentBytes, &s.sentPadBytes, abortedFn); e != nil {
+				if s.metrics != nil {
+					s.metrics.txPending.Add(1)
+				}
+				e := writeStreamDataSmear(ac, s.id, buf[:n], s.burstSmear, &s.sentBytes, &s.sentPadBytes, abortedFn)
+				if s.metrics != nil {
+					if e == nil {
+						s.metrics.tx.Add(uint64(n))
+					}
+					s.metrics.txPending.Add(-1)
+				}
+				if e != nil {
 					if errors.Is(e, ErrStreamReset) {
 						// Only this logical stream was aborted mid-smear; keep the
 						// shared Mux tunnel and all other streams (e.g. Discord) alive.
@@ -584,6 +601,9 @@ drain:
 				}
 				break drain
 			}
+			if s.metrics != nil {
+				s.metrics.dequeue()
+			}
 			if firstRecv.IsZero() && len(data) > 0 {
 				firstRecv = time.Now()
 			}
@@ -604,6 +624,9 @@ drain:
 				written += n
 				received += int64(n)
 				if n > 0 {
+					if s.metrics != nil {
+						s.metrics.rx.Add(uint64(n))
+					}
 					s.touch()
 					if sentClosed {
 						sentClosedAt = time.Now()
@@ -1019,6 +1042,7 @@ type MuxClientSession struct {
 	onClosed          func()
 	budget            *queueBudget
 	transport         muxTransport
+	monitor           sessionMonitor
 }
 
 func (m *MuxClientSession) recordThroughput(bytes int64, dur time.Duration) {
@@ -1252,6 +1276,9 @@ func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net
 	st.isUDP = (target == udpAssocTarget)
 	st.budget = m.budget
 	st.burstSmear = m.burstSmear && !st.isUDP
+	if !st.isUDP {
+		st.metrics = &streamMetrics{sessionCounters: &m.monitor.sessionCounters}
+	}
 
 	var dg *datagramMux
 	var dgRing *udpRingQueue
@@ -1271,6 +1298,7 @@ func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net
 		return false, ErrStreamReset
 	}
 	m.streams[streamID] = st
+	m.monitor.active.Add(1)
 	m.mu.Unlock()
 
 	defer func() {
@@ -1279,6 +1307,7 @@ func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net
 		}
 		st.finish()
 		st.releaseBytes(-1)
+		m.monitor.active.Add(-1)
 		m.mu.Lock()
 		delete(m.streams, streamID)
 		shouldClose := m.draining.Load() && len(m.streams) == 0
@@ -1308,10 +1337,12 @@ func (m *MuxClientSession) relayWithDGContext(openCtx context.Context, local net
 			return false, ErrStreamReset
 		}
 		st.established.Store(true)
+		m.monitor.opens.Add(1)
 	case <-openDone:
 		st.reset(m.ac)
 		return false, openCtx.Err()
 	case <-timer.C:
+		m.monitor.timeouts.Add(1)
 		st.reset(m.ac)
 		return false, ErrStreamReset
 	}
@@ -1382,6 +1413,7 @@ func (c *SOCKS5Client) ResetSessions() {
 		delete(c.retired, s)
 	}
 	c.retryAfter = time.Time{}
+	c.supervisor.retryAt = time.Time{}
 	if c.slotCond != nil {
 		c.slotCond.Broadcast()
 	}
@@ -1565,6 +1597,7 @@ func (c *SOCKS5Client) publishMuxLocked(slot int, sess *MuxClientSession) {
 		c.muxMu.Unlock()
 	}
 	sess.budget = &c.queue
+	c.monitorLocked(sess)
 	c.muxPool[slot] = sess
 	sess.start()
 }
@@ -1588,6 +1621,9 @@ func (c *SOCKS5Client) maybeProbeLocked() {
 	slot := -1
 	for i, s := range c.muxPool {
 		if s == nil || !s.isHealthy() || c.slotDialing[i] {
+			if c.cfg.ProbeEchoAddr != "" {
+				continue
+			}
 			return
 		}
 		tr := s.transport
@@ -1619,27 +1655,40 @@ func (c *SOCKS5Client) maybeProbeLocked() {
 	if f.PrimaryDialContext == nil && f.PrimaryDial == nil {
 		return
 	}
-	c.stopProbeLocked()
 	timeout := f.primaryTimeout(old.transport.timeout)
 	if timeout <= 0 {
 		timeout = DefaultQUICProbeTimeout
 	}
 	timeout = min(timeout, c.cfg.HandshakeTimeout)
-	ctx, cancel := context.WithTimeout(c.ctx, timeout)
-	c.probeCancel = cancel
-	c.probeDone = make(chan struct{})
-	go c.probeMux(ctx, slot, old, c.poolGen, epoch, timeout)
+	c.launchProbeLocked(slot, old, epoch, timeout)
 }
 
 func (c *SOCKS5Client) probeMux(ctx context.Context, slot int, old *MuxClientSession, gen, epoch uint64, timeout time.Duration) {
 	tr := old.transport
 	f := tr.dialer
-	remote, err := f.dialPrimary(ctx, tr.addr, timeout)
+	fallback := tr.kind == "quic"
+	var remote net.Conn
+	var err error
+	if fallback {
+		tr.kind = f.FallbackName
+		if f.FallbackDialContext != nil {
+			remote, err = f.FallbackDialContext(ctx, tr.addr, timeout)
+		} else {
+			remote, err = f.FallbackDial(tr.addr, timeout)
+		}
+	} else {
+		tr.kind = f.PrimaryName
+		remote, err = f.dialPrimary(ctx, tr.addr, timeout)
+	}
 	var sess *MuxClientSession
+	stage := StageConnect
 	if err == nil {
 		sess, err = c.handshakeMux(ctx, remote)
 		if err == nil {
-			err = ctx.Err()
+			stage = StageHandshake
+			if c.cfg.ProbeEchoAddr != "" {
+				stage, err = verifyEcho(ctx, sess, c.cfg.ProbeEchoAddr)
+			}
 		}
 	}
 
@@ -1647,12 +1696,31 @@ func (c *SOCKS5Client) probeMux(ctx context.Context, slot int, old *MuxClientSes
 	// A probe deadline counts as a failure. Close and ResetSessions both
 	// advance poolGen, so a canceled generation cannot affect the new pool.
 	current := gen == c.poolGen && c.muxPool[slot] == old
-	if current {
+	if err == nil {
+		err = ctx.Err()
+	}
+	if current && !fallback {
 		f.recordPrimary(epoch, err)
 	}
 	swap := current && err == nil && old.isHealthy()
+	if current && fallback {
+		swap = swap && old.monitor.snapshot.Health == Degraded
+		c.supervisor.retryAt = time.Now().Add(10*time.Second)
+		if swap {
+			f.recordPrimary(epoch, errDegraded)
+		}
+	}
+	if current {
+		report := &old.monitor.snapshot
+		if swap {
+			report = &sess.monitor.snapshot
+		}
+		report.ProbeStage, report.ProbeFailed = stage, err != nil
+		report.ProbeTransport, report.ProbeAt = tr.kind, time.Now()
+	}
 	if swap {
-		sess.transport.kind = "quic"
+		c.supervisor.state = SupervisorSwitching
+		sess.transport = tr
 		old.draining.Store(true)
 		c.retired[old] = struct{}{}
 		c.publishMuxLocked(slot, sess)
@@ -1670,12 +1738,17 @@ func (c *SOCKS5Client) probeMux(ctx context.Context, slot int, old *MuxClientSes
 	c.probeCancel = nil
 	close(c.probeDone)
 	c.probeDone = nil
-	if !swap {
+	c.supervisor.state = SupervisorIdle
+	if !swap || fallback {
 		c.maybeProbeLocked()
 	}
 	c.muxMu.Unlock()
 	if swap && f.OnSelect != nil {
-		f.OnSelect(f.PrimaryName, nil)
+		if fallback {
+			f.OnSelect(tr.kind, errDegraded)
+		} else {
+			f.OnSelect(tr.kind, nil)
+		}
 	}
 }
 
@@ -1697,6 +1770,8 @@ func (c *SOCKS5Client) dialMuxSlotContext(ctx context.Context) (*MuxClientSessio
 		sess.transport = *tr
 	} else if _, ok := remote.(*quicStreamConn); ok {
 		sess.transport.kind = "quic"
+	} else if _, ok := remote.(*httpAssetClient); ok {
+		sess.transport.kind = "http"
 	} else {
 		sess.transport.kind = "tcp"
 	}
@@ -1704,6 +1779,7 @@ func (c *SOCKS5Client) dialMuxSlotContext(ctx context.Context) (*MuxClientSessio
 }
 
 func (c *SOCKS5Client) handshakeMux(ctx context.Context, remote net.Conn) (*MuxClientSession, error) {
+	connected := time.Now()
 	if c.closed.Load() {
 		_ = remote.Close()
 		return nil, ErrMuxClosed
@@ -1749,6 +1825,8 @@ func (c *SOCKS5Client) handshakeMux(ctx context.Context, remote net.Conn) (*MuxC
 		}
 	}
 	sess := prepareMuxClientSession(ac)
+	sess.monitor.snapshot.ConnectedAt = connected
+	sess.monitor.snapshot.HandshakeAt = time.Now()
 	sess.burstSmear = c.cfg.BurstSmear
 	sess.negotiatedVersion = negVer
 	sess.negotiatedCaps = negCaps
